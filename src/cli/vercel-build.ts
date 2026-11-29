@@ -12,7 +12,8 @@
  *           .vc-config.json        — runtime + handler + streaming/maxDuration
  *           package.json           — { "type": "module" } so .js is treated ESM
  *           functions/<name>.js    — esbuild entry (the Vercel Node handler)
- *           chunks/<hash>.js       — shared ESM chunks (copied per function)
+ *           chunks/<hash>.js       — shared ESM chunks (hard-linked into each
+ *                                    function; copied where a link is refused)
  *
  * A function placed at `functions/functions/v1/<name>.func` is served by Vercel
  * at the route `/functions/v1/<name>` — matching the path shape the frontend
@@ -49,6 +50,7 @@
 
 import {
   copyFile,
+  link,
   mkdir,
   mkdtemp,
   readFile,
@@ -115,6 +117,14 @@ export interface VercelBuildOptions {
    * the merged `config.json` is left untouched.
    */
   deploymentId?: string;
+  /**
+   * Hard-link a module file shared by several functions instead of writing it
+   * once per function, so the output takes the disk space of its distinct
+   * files. Each `.func` still holds every file it needs as a regular file.
+   * A file is copied where the filesystem refuses a link. Defaults to true;
+   * set false when a later step edits emitted files in place per function.
+   */
+  linkFiles?: boolean;
   /** Progress callback for CLI/status reporting. */
   onProgress?: (event: VercelBuildProgress) => void;
 }
@@ -178,6 +188,10 @@ export interface VercelBuildResult {
   subpathRoutes: number;
   /** Custom deployment ID written into `config.json`, if one was requested. */
   deploymentId?: string;
+  /** Module files (and source maps) placed as hard links. */
+  linkedFiles: number;
+  /** Module files (and source maps) written as copies. */
+  copiedFiles: number;
   durationMs: number;
 }
 
@@ -390,6 +404,7 @@ async function buildVercelOnce(
   const pathPrefix = normalizePrefix(opts.pathPrefix ?? DEFAULT_PATH_PREFIX);
   const runtime = opts.runtime ?? DEFAULT_RUNTIME;
   const sourcemap = opts.sourcemap ?? "linked";
+  const linkFiles = opts.linkFiles ?? true;
   const defaultMaxDuration = opts.defaultMaxDuration ?? DEFAULT_MAX_DURATION;
   const maxDurationCap = opts.maxDurationCap ?? DEFAULT_MAX_DURATION_CAP;
   // Validate up front so a malformed id fails before any bundling work.
@@ -411,7 +426,7 @@ async function buildVercelOnce(
 
   // Bundle into a throwaway staging dir, then distribute each function's
   // module files into its own `.func` directory. Staging keeps the chunk
-  // graph intact (shared chunks are emitted once) while letting us copy the
+  // graph intact (shared chunks are emitted once) while letting us place the
   // reachable set per function so each `.func` is self-contained.
   const stageDir = await mkdtemp(join(tmpdir(), "1tube-vercel-"));
   try {
@@ -449,6 +464,31 @@ async function buildVercelOnce(
     const functionsRoot = join(outDir, "functions", ...pathPrefix.split("/"));
     const entries: VercelFunctionEntry[] = [];
 
+    // A chunk reachable from N functions would otherwise be written N times.
+    // Link each staged file into place, and link later functions to the first
+    // placement: the staging dir can sit on another device than the output
+    // (a tmpfs `/tmp`), where only links between `.func` dirs succeed.
+    const placed = new Map<string, string>();
+    let linkedFiles = 0;
+    let copiedFiles = 0;
+    const placeFile = async (staged: string, dest: string): Promise<void> => {
+      if (linkFiles) {
+        try {
+          await link(placed.get(staged) ?? staged, dest);
+          if (!placed.has(staged)) placed.set(staged, dest);
+          linkedFiles++;
+          return;
+        } catch (err) {
+          // A missing source is the caller's to judge (optional source maps);
+          // any other refusal (cross-device, no link support) means copy.
+          if (isNotFound(err)) throw err;
+        }
+      }
+      await copyFile(staged, dest);
+      if (linkFiles && !placed.has(staged)) placed.set(staged, dest);
+      copiedFiles++;
+    };
+
     for (const fn of chunked.functions) {
       const funcDir = join(functionsRoot, `${fn.name}.func`);
       // Replace any stale artifact so removed chunks don't linger.
@@ -458,10 +498,10 @@ async function buildVercelOnce(
         const src = join(stageDir, moduleFile);
         const dest = join(funcDir, moduleFile);
         await ensureDir(dirname(dest));
-        await copyFile(src, dest);
+        await placeFile(src, dest);
         if (sourcemap === "linked") {
           try {
-            await copyFile(`${src}.map`, `${dest}.map`);
+            await placeFile(`${src}.map`, `${dest}.map`);
           } catch (err) {
             if (!isNotFound(err)) throw err;
           }
@@ -547,6 +587,8 @@ async function buildVercelOnce(
       configPath,
       subpathRoutes: merge.routeCount,
       ...(deploymentId !== undefined ? { deploymentId } : {}),
+      linkedFiles,
+      copiedFiles,
       durationMs: performance.now() - startedAt,
     };
   } finally {
@@ -575,6 +617,7 @@ export async function buildVercel(
  *   --only A,B,C           build a subset of functions
  *   --sourcemap none|linked|inline   (default: linked)
  *   --minify               minify bundles
+ *   --no-link-files        write every module file as a copy (no hard links)
  *   --path-prefix <p>      route prefix under functions/ (default functions/v1)
  *   --runtime <id>         Vercel runtime (default nodejs24.x)
  *   --max-duration <s>     fallback maxDuration seconds (default 800)
@@ -590,6 +633,7 @@ export async function runVercelBuild(args: string[]): Promise<number> {
   let only: string[] | undefined;
   let sourcemap: boolean | "linked" | "inline" = "linked";
   let minify = false;
+  let linkFiles = true;
   let esbuildTarget: string | undefined;
   let pathPrefix = DEFAULT_PATH_PREFIX;
   let runtime = DEFAULT_RUNTIME;
@@ -627,6 +671,8 @@ export async function runVercelBuild(args: string[]): Promise<number> {
       }
     } else if (a === "--minify") {
       minify = true;
+    } else if (a === "--no-link-files") {
+      linkFiles = false;
     } else if (a === "--ecma-target" && args[i + 1]) {
       esbuildTarget = args[++i];
     } else if (a.startsWith("--ecma-target=")) {
@@ -717,6 +763,7 @@ export async function runVercelBuild(args: string[]): Promise<number> {
       ...(only ? { only } : {}),
       sourcemap,
       minify,
+      linkFiles,
       ...(esbuildTarget ? { esbuildTarget } : {}),
       pathPrefix,
       runtime,
@@ -763,7 +810,7 @@ export async function runVercelBuild(args: string[]): Promise<number> {
       `[1tube vercel-build] emitted ${result.functions.length} function(s) ` +
         `(${fmt(totalBytes)}) into ${result.functionsRoot} in ${
           result.durationMs.toFixed(0)
-        }ms`,
+        }ms; ${result.linkedFiles} file(s) hard-linked, ${result.copiedFiles} copied`,
     );
     console.log(
       `[1tube vercel-build] deploy with: vercel deploy --prebuilt`,
@@ -787,6 +834,9 @@ Options:
       --only A,B,C           Build only the named subset
       --sourcemap MODE       none | linked (default) | inline
       --minify               Minify bundles
+      --no-link-files        Write every module file as a copy. By default a
+                             file shared by several functions is hard-linked
+                             (copied where the filesystem refuses a link).
       --ecma-target TARGET   esbuild syntax target, e.g. es2024 | esnext
                              (default: ${DEFAULT_ESBUILD_TARGET})
       --path-prefix <p>      Route prefix under functions/ (default: functions/v1)

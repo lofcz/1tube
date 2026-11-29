@@ -19,7 +19,17 @@ import {
   assertThrows,
 } from "./_assert.ts";
 import { setDefaultTimeout, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  link as hardLink,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -1076,3 +1086,127 @@ test(
     }
   },
 );
+
+/** Whether the temp filesystem accepts hard links (the build copies otherwise). */
+async function tempDirHardLinks(): Promise<boolean> {
+  const dir = await tmpOutDir("linkprobe");
+  try {
+    await writeFile(join(dir, "a"), "x");
+    await hardLink(join(dir, "a"), join(dir, "b"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** Module files (with their source maps) that both functions carry. */
+async function sharedArtifacts(
+  a: { funcDir: string; moduleFiles: string[] },
+  b: { funcDir: string; moduleFiles: string[] },
+): Promise<string[]> {
+  const shared: string[] = [];
+  for (const file of a.moduleFiles) {
+    if (!b.moduleFiles.includes(file)) continue;
+    shared.push(file);
+    if (await exists(join(a.funcDir, `${file}.map`))) shared.push(`${file}.map`);
+  }
+  return shared;
+}
+
+test(
+  "buildVercel hard-links module files shared between functions",
+  async () => {
+    const out = await tmpOutDir("links");
+    try {
+      const result = await buildVercel({
+        functionsDir: PLAYGROUND,
+        outDir: out,
+        only: ["hello", "echo"],
+      });
+      const [a, b] = result.functions;
+      const shared = await sharedArtifacts(a, b);
+      assert(
+        shared.some((f) => f.endsWith(".js")) && shared.some((f) => f.endsWith(".map")),
+        "hello and echo should share a chunk and its source map",
+      );
+
+      // Every placed file is counted once, as a link or as a copy.
+      let placed = 0;
+      for (const fn of result.functions) {
+        for (const file of fn.moduleFiles) {
+          placed++;
+          if (await exists(join(fn.funcDir, `${file}.map`))) placed++;
+        }
+      }
+      assertEquals(result.linkedFiles + result.copiedFiles, placed);
+
+      const linkable = await tempDirHardLinks();
+      if (linkable) assertEquals(result.copiedFiles, 0);
+      for (const file of shared) {
+        const first = await stat(join(a.funcDir, file));
+        const second = await stat(join(b.funcDir, file));
+        // Each function holds the file itself, never a symlink to elsewhere.
+        assert(first.isFile() && second.isFile());
+        assertEquals(
+          await readFile(join(a.funcDir, file), "utf8"),
+          await readFile(join(b.funcDir, file), "utf8"),
+        );
+        if (linkable) {
+          assertEquals(first.nlink, 2, `${file} should be one file with two names`);
+          assertEquals(second.nlink, 2);
+          if (process.platform !== "win32") assertEquals(first.ino, second.ino);
+        }
+      }
+    } finally {
+      await rm(out, { recursive: true, force: true }).catch(() => {});
+    }
+  },
+);
+
+test(
+  "buildVercel writes separate copies with linkFiles: false",
+  async () => {
+    const out = await tmpOutDir("copies");
+    try {
+      const result = await buildVercel({
+        functionsDir: PLAYGROUND,
+        outDir: out,
+        only: ["hello", "echo"],
+        linkFiles: false,
+      });
+      assertEquals(result.linkedFiles, 0);
+      assert(result.copiedFiles > 0);
+      const [a, b] = result.functions;
+      const shared = await sharedArtifacts(a, b);
+      assert(shared.length > 0, "hello and echo should share a chunk");
+      for (const file of shared) {
+        assertEquals((await stat(join(a.funcDir, file))).nlink, 1);
+        assertEquals((await stat(join(b.funcDir, file))).nlink, 1);
+      }
+    } finally {
+      await rm(out, { recursive: true, force: true }).catch(() => {});
+    }
+  },
+);
+
+test("runVercelBuild accepts --no-link-files", async () => {
+  const out = await tmpOutDir("flag");
+  try {
+    const code = await runVercelBuild([
+      "--functions",
+      PLAYGROUND,
+      "--out",
+      out,
+      "--only",
+      "hello",
+      "--sourcemap",
+      "none",
+      "--no-link-files",
+    ]);
+    assertEquals(code, 0);
+  } finally {
+    await rm(out, { recursive: true, force: true }).catch(() => {});
+  }
+});
