@@ -1,7 +1,7 @@
 /**
  * Deno import-map support (`imports` + `scopes` from deno.json[c]).
  *
- * Bun has no notion of deno.json, so the compat plugin's source rewriter and
+ * Bun has no notion of deno.json, so the compat plugin's import redirection and
  * the HMR dep-graph both resolve aliases through `compat/import-map.ts`.
  */
 

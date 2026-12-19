@@ -60,7 +60,7 @@ export interface CaptureOptions {
    * one the bundle was built with. Omitted = no import map.
    */
   configPath?: string;
-  /** Functions root, so `_shared/*` files get import-map rewriting too. */
+  /** Functions root, so `_shared/*` files resolve through the import map too. */
   functionsDir?: string;
 }
 

@@ -4,7 +4,7 @@
  * A shared module (Supabase's `_shared/profile-cache.ts` convention) has
  * process-wide side effects that must run ONCE, not once per function. The
  * shared runtime evaluates it in one dedicated `Bun.ModuleGraph`; the compat
- * plugin rewrites each function's import of it to a stub that re-exports
+ * plugin resolves each function's import of it to a stub that re-exports
  * the singleton. These tests pin the semantics:
  *
  *   1. The top-level side effect runs once total, however many functions

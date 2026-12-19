@@ -23,7 +23,7 @@ import { assert, assertEquals, assertRejects, assertStringIncludes } from "./_as
 import { FunctionRegistry } from "../src/registry.ts";
 import { FunctionSupervisor } from "../src/supervisor.ts";
 import { createFunctionHost, type FunctionHostOptions } from "../src/backends/bun/function-host.ts";
-import { configureCompat, rewriteImports } from "../src/compat/plugin.ts";
+import { configureCompat, isRedirectedSource, redirectImport } from "../src/compat/plugin.ts";
 import { createDependencyManager, parseReleaseAge } from "../src/compat/deps.ts";
 import { absolutizeImports, createRemoteModuleCache } from "../src/compat/remote.ts";
 import { createSharedDependencies, type SharedDependencies } from "../src/compat/shared-deps.ts";
@@ -54,7 +54,7 @@ interface Project {
 
 /**
  * A temp project with host packages and a fake `bun` for managed installs.
- * Every function root is distinct, so the plugin's (accumulating) rewrite
+ * Every function root is distinct, so the plugin's (accumulating) function
  * roots never overlap between tests.
  */
 async function makeProject(): Promise<Project> {
@@ -409,7 +409,7 @@ import { typed, E } from "https://deno.test/x/mod.ts";`,
 });
 
 // ---------------------------------------------------------------------------
-// Import maps, shared modules, rewriting
+// Import maps, shared modules, import redirection
 // ---------------------------------------------------------------------------
 
 function projectMap(p: Project): ImportMap {
@@ -420,67 +420,153 @@ function projectMap(p: Project): ImportMap {
       "pkg-alias": "npm:hostpkg@^2",
       "pkg-alias/": "npm:hostpkg@^2/",
       "remote-alias": "https://esm.test/util.js",
+      "path-alias": "node:path",
     },
     scopes: { "./scoped/": { "@lib": "./_vendor/scoped-lib.ts" } },
     base: join(p.functions, "deno.json"),
   };
 }
 
-describe("compat-plugin: import maps and rewriting", () => {
-  test("rewriteImports changes only the quoted specifiers and keeps line numbers", async () => {
+describe("compat-plugin: import maps and redirection", () => {
+  test("redirectImport resolves aliases by importer and leaves everything else to Bun", async () => {
     const p = await makeProject();
-    configureCompat({ importMap: projectMap(p) });
+    const { fetch } = fakeFetch({});
+    configureCompat({
+      importMap: projectMap(p),
+      deps: depsFor(p),
+      remote: createRemoteModuleCache({ dir: join(p.root, "rc"), fetch }),
+    });
+    await write(join(p.functions, "_vendor", "lib.ts"), `export const lib = "global-lib";\n`);
+    await write(join(p.functions, "_vendor", "scoped-lib.ts"), `export const lib = "scoped-lib";\n`);
+    await write(join(p.functions, "_shared", "b.ts"), `export const b = 1;\n`);
+    await write(join(p.functions, "fn", "rel.ts"), `export default 1;\n`);
     const file = join(p.functions, "fn", "index.ts");
-    const code = `import { a } from "@lib";
-import {
-  b,
-} from '@shared/b.ts';
-export * from "@shared/c.ts";
-const d = await import("@lib");
-import fs from "node:fs";
-import rel from "./rel.ts";
-import other from "not-mapped";
-`;
-    const out = rewriteImports(code, file);
-    assertEquals(out.split("\n").length, code.split("\n").length);
-    assertEquals(
-      out,
-      `import { a } from "${p.functions}/_vendor/lib.ts";
-import {
-  b,
-} from '${p.functions}/_shared/b.ts';
-export * from "${p.functions}/_shared/c.ts";
-const d = await import("${p.functions}/_vendor/lib.ts");
-import fs from "node:fs";
-import rel from "./rel.ts";
-import other from "not-mapped";
-`,
-    );
+
+    assertEquals(redirectImport("@lib", file), { path: join(p.functions, "_vendor", "lib.ts") });
+    assertEquals(redirectImport("@shared/b.ts", file), { path: join(p.functions, "_shared", "b.ts") });
+    assertEquals(redirectImport("pkg-alias", file), { path: join(p.root, "node_modules", "hostpkg", "index.js") });
+    assertEquals(redirectImport("pkg-alias/sub", file), { path: join(p.root, "node_modules", "hostpkg", "sub.js") });
+    assertEquals(redirectImport("remote-alias", file), {
+      path: "https://esm.test/util.js",
+      namespace: "1tube-remote",
+    });
+    assertEquals(redirectImport("path-alias", file), { path: "node:path" });
     // Scopes apply by importer location.
-    assertStringIncludes(
-      rewriteImports(`import x from "@lib";`, join(p.functions, "scoped", "index.ts")),
-      "/_vendor/scoped-lib.ts",
+    assertEquals(redirectImport("@lib", join(p.functions, "scoped", "index.ts")), {
+      path: join(p.functions, "_vendor", "scoped-lib.ts"),
+    });
+    // Nothing to redirect: Bun resolves these itself.
+    for (const spec of ["node:fs", "./rel.ts", "not-mapped", "hostpkg", "npm:hostpkg@^2"]) {
+      assertEquals(redirectImport(spec, file), undefined, spec);
+    }
+    // An alias whose target does not exist fails naming the target.
+    await assertRejects(
+      async () => redirectImport("@shared/missing.ts", file),
+      Error,
+      join(p.functions, "_shared", "missing.ts"),
     );
-    // Syntax errors are left for Bun to report against the original.
-    assertEquals(rewriteImports(`import { from "@lib"`, file), `import { from "@lib"`);
   });
 
-  test("rewritten specifiers are escaped (backslashes in Windows paths)", async () => {
-    // Nothing is read from disk: only the rewritten text is checked.
-    const functions = join(tmpdir(), "1tube-escape", "functions");
+  test("an alias target is used as the exact path it names (backslash segment)", async () => {
+    const p = await makeProject();
     // A backslash path segment: a separator on Windows, a literal on POSIX.
-    // Inserted unescaped, its `\v` would parse as a vertical tab.
-    const target = join(functions, "a\\vb", "lib.ts");
+    const target = join(p.functions, "a\\vb", "lib.ts");
+    await write(target, `export const where = "backslash";\n`);
     configureCompat({
-      importMap: { imports: { "@win": pathToFileURL(target).href }, base: join(functions, "deno.json") },
+      importMap: { imports: { "@win": pathToFileURL(target).href }, base: join(p.functions, "deno.json") },
+      functionRoots: [p.functions],
     });
-    const out = rewriteImports(
-      `import { a } from "@win";\nimport b from '@win';\nconst c = await import("@win");\n`,
-      join(functions, "fn", "index.ts"),
+    assertEquals(redirectImport("@win", join(p.functions, "fn", "index.ts")), { path: target });
+    await write(
+      join(p.functions, "win", "index.ts"),
+      fn(`import { where } from "@win";\nconst lazy = await import("@win");`, `{ where, lazy: lazy.where }`),
     );
-    const specifiers = new Bun.Transpiler({ loader: "ts" }).scanImports(out).map((i) => i.path);
-    assert(specifiers.length > 0);
-    for (const s of specifiers) assertEquals(s, target);
+    const b = await bootHost(p);
+    assertEquals(b.errors, []);
+    assertEquals(await b.json("win"), { where: "backslash", lazy: "backslash" });
+  });
+
+  test("only module files under a function root, outside node_modules, are redirected", async () => {
+    const p = await makeProject();
+    configureCompat({ importMap: projectMap(p), functionRoots: [p.functions] });
+    assert(isRedirectedSource(join(p.functions, "fn", "index.ts")));
+    assert(isRedirectedSource(join(p.functions, "_shared", "deep", "x.mjs")));
+    assert(!isRedirectedSource(join(p.functions, "fn", "node_modules", "pkg", "index.js")));
+    assert(!isRedirectedSource(join(p.root, "elsewhere", "index.ts")));
+    assert(!isRedirectedSource(p.functions + "-sibling/fn/index.ts"));
+    // What `Bun.resolveSync(spec, dir)` and a graph's entry import report
+    // as the importer: a directory, and the graph itself.
+    assert(!isRedirectedSource(join(p.functions, "fn")));
+    assert(!isRedirectedSource(join(p.functions, "[module-graph]")));
+
+    // A package that happens to use an aliased name keeps its own meaning
+    // of it: its files are not under the import map.
+    await write(join(p.functions, "_vendor", "lib.ts"), `export const lib = "global-lib";\n`);
+    const pkg = join(p.root, "node_modules", "uses-lib");
+    await write(join(pkg, "package.json"), JSON.stringify({ name: "uses-lib", version: "1.0.0", type: "module", exports: "./index.js" }));
+    await write(join(pkg, "index.js"), `export { lib } from "@lib";\n`);
+    await write(join(pkg, "node_modules", "@lib", "package.json"), JSON.stringify({ name: "@lib", version: "1.0.0", type: "module", exports: "./index.js" }));
+    await write(join(pkg, "node_modules", "@lib", "index.js"), `export const lib = "package-own-lib";\n`);
+    await write(
+      join(p.functions, "both", "index.ts"),
+      fn(`import { lib } from "@lib";\nimport { lib as theirs } from "uses-lib";`, `{ lib, theirs }`),
+    );
+    const b = await bootHost(p, { importMap: projectMap(p) });
+    assertEquals(b.errors, []);
+    assertEquals(await b.json("both"), { lib: "global-lib", theirs: "package-own-lib" });
+  });
+
+  test("aliases apply to dynamic imports, computed ones included, and to re-exports", async () => {
+    const p = await makeProject();
+    configureCompat({ importMap: projectMap(p), deps: depsFor(p), functionRoots: [p.functions] });
+    await write(join(p.functions, "_vendor", "lib.ts"), `export const lib = "global-lib";\n`);
+    await write(join(p.functions, "_shared", "cors.ts"), `export const cors = "shared-cors";\n`);
+    await write(join(p.functions, "dyn", "barrel.ts"), `export * from "@shared/cors.ts";\nexport { lib as viaBarrel } from "@lib";\n`);
+    await write(
+      join(p.functions, "dyn", "index.ts"),
+      fn(
+        `import { cors, viaBarrel } from "./barrel.ts";
+const literal = await import("@lib");
+const name = ["pkg", "alias"].join("-");
+const computed = await import(name);`,
+        `{ cors, viaBarrel, literal: literal.lib, computed: computed.from }`,
+      ),
+    );
+    const b = await bootHost(p, { importMap: projectMap(p), deps: depsFor(p) });
+    assertEquals(b.errors, []);
+    assertEquals(await b.json("dyn"), {
+      cors: "shared-cors",
+      viaBarrel: "global-lib",
+      literal: "global-lib",
+      computed: "host",
+    });
+  });
+
+  test("function sources load unchanged: error positions are the ones on disk", async () => {
+    const p = await makeProject();
+    const sharedDeps: SharedDependencies = createSharedDependencies();
+    cleanups.push(() => sharedDeps.dispose());
+    const deps = depsFor(p);
+    configureCompat({ importMap: projectMap(p), deps, sharedDeps, functionRoots: [p.functions] });
+    await write(join(p.functions, "_vendor", "lib.ts"), `export const lib = "global-lib";\n`);
+    // Line 6, column 9 holds the `new Error`. Aliases longer and shorter
+    // than their targets precede it, on the same line too.
+    await write(
+      join(p.functions, "trace", "index.ts"),
+      `import { lib } from "@lib";
+import {
+  from,
+} from "pkg-alias";
+(globalThis as any).__edgeFunctionRegistry.register(async () => { void lib; void from; const m = await import("@lib");
+  try { throw new Error("positioned"); } catch (e) { return Response.json({ stack: (e as Error).stack, lib: m.lib }); }
+}, { public: true });
+`,
+    );
+    const b = await bootHost(p, { importMap: projectMap(p), deps });
+    assertEquals(b.errors, []);
+    const out = await b.json("trace");
+    assertEquals(out.lib, "global-lib");
+    assertStringIncludes(out.stack, `${join(p.functions, "trace", "index.ts")}:6:`);
   });
 
   test("functions resolve deno.json aliases: files, prefixes, scopes, npm: and https: targets", async () => {
@@ -502,8 +588,9 @@ import other from "not-mapped";
 import { cors } from "@shared/cors.ts";
 import { from } from "pkg-alias";
 import { sub } from "pkg-alias/sub";
-import { helper } from "remote-alias";`,
-        `{ lib, cors, from, sub, remote: helper() }`,
+import { helper } from "remote-alias";
+import { basename } from "path-alias";`,
+        `{ lib, cors, from, sub, remote: helper(), builtin: basename("/a/b.txt") }`,
       ),
     );
     await write(join(p.functions, "scoped", "index.ts"), fn(`import { lib } from "@lib";`, `{ lib }`));
@@ -515,6 +602,7 @@ import { helper } from "remote-alias";`,
       from: "host",
       sub: "host-sub",
       remote: "remote",
+      builtin: "b.txt",
     });
     assertEquals(await b.json("scoped"), { lib: "scoped-lib" });
     // The dep-graph sees through the same aliases (HMR precision).
@@ -539,17 +627,18 @@ import { helper } from "remote-alias";`,
       idForPath: (abs) => (abs === sharedPath ? "pc-test" : undefined),
       exportNames: () => Object.keys(singleton),
     };
-    configureCompat({
-      shared: provider,
-      importMap: { imports: { "@pc": "./_shared/profile-cache.ts" }, base: join(p.functions, "deno.json") },
-      functionRoots: [p.functions],
+    const importMap: ImportMap = { imports: { "@pc": "./_shared/profile-cache.ts" }, base: join(p.functions, "deno.json") };
+    configureCompat({ shared: provider, importMap, functionRoots: [p.functions] });
+    assertEquals(redirectImport("../_shared/profile-cache.ts", join(p.functions, "a", "index.ts")), {
+      path: sharedPath,
+      namespace: "1tube-shared",
     });
-    assertEquals(
-      rewriteImports(`import { token } from "../_shared/profile-cache.ts";`, join(p.functions, "a", "index.ts")),
-      `import { token } from "1tube-shared:${sharedPath}";`,
-    );
+    assertEquals(redirectImport("@pc", join(p.functions, "a", "index.ts")), {
+      path: sharedPath,
+      namespace: "1tube-shared",
+    });
     // The shared module's own imports are never redirected to itself.
-    assertEquals(rewriteImports(`import "./profile-cache.ts";`, sharedPath), `import "./profile-cache.ts";`);
+    assertEquals(redirectImport("./profile-cache.ts", sharedPath), undefined);
 
     await write(
       join(p.functions, "direct", "index.ts"),
@@ -559,10 +648,13 @@ import { helper } from "remote-alias";`,
       join(p.functions, "aliased", "index.ts"),
       fn(`import * as pc from "@pc";`, `{ token: pc.token, odd: (pc as any)["not-an-ident"], real: (pc as any).real ?? null }`),
     );
-    const b = await bootHost(p);
+    const b = await bootHost(p, { importMap });
     assertEquals(b.errors, []);
     assertEquals(await b.json("direct"), { token: "singleton-token", dflt: "dflt" });
     assertEquals(await b.json("aliased"), { token: "singleton-token", odd: 1, real: null });
+    // The dep-graph resolves with Bun directly and so still tracks the
+    // source file behind the stub: editing it reloads both importers.
+    assertEquals([...b.host.depGraph.affected([sharedPath])].sort(), ["aliased", "direct"]);
   });
 });
 
@@ -587,10 +679,21 @@ describe("compat-plugin: shared dependencies", () => {
     const deps = depsFor(p);
     configureCompat({ deps, sharedDeps, functionRoots: [p.functions] });
     await twoFunctions(p);
-    assertStringIncludes(
-      rewriteImports(`import x from "hostpkg";\nimport fs from "node:fs";\nimport r from "./r.ts";`, join(p.functions, "bare", "index.ts")),
-      `from "1tube-dep:hostpkg";\nimport fs from "node:fs";\nimport r from "./r.ts";`,
-    );
+    const own = join(p.functions, "bare", "index.ts");
+    const hostpkg = join(p.root, "node_modules", "hostpkg", "index.js");
+    await write(join(p.functions, "bare", "r.ts"), `export default 1;\n`);
+    await write(join(p.functions, "_shared", "util.ts"), `import "hostpkg";\nexport const util = 1;\n`);
+    // A function's own file gets a stub for packages and for shared code…
+    assertEquals(redirectImport("hostpkg", own), { path: hostpkg, namespace: "1tube-dep" });
+    assertEquals(redirectImport("npm:hostpkg@^2", own), { path: hostpkg, namespace: "1tube-dep" });
+    assertEquals(redirectImport("../_shared/util.ts", own), {
+      path: join(p.functions, "_shared", "util.ts"),
+      namespace: "1tube-dep",
+    });
+    // …but not for builtins or its own files, and shared code imports directly.
+    assertEquals(redirectImport("node:fs", own), undefined);
+    assertEquals(redirectImport("./r.ts", own), undefined);
+    assertEquals(redirectImport("hostpkg", join(p.functions, "_shared", "util.ts")), undefined);
 
     const b = await bootHost(p, { deps });
     assertEquals(b.errors, []);
