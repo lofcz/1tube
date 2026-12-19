@@ -152,6 +152,14 @@ export const VERCEL_PROFILE: BundleProfile = {
   platform: "node",
   conditions: ["node", "import", "default"],
   mainFields: ["module", "main"],
+  // A bundled CommonJS package that reads `__filename` or `__dirname` (the
+  // TypeScript compiler does at load) would throw in an ES module. Node gives
+  // every ES module the same two values on `import.meta`; they name the output
+  // file the code ended up in, which is where it runs from.
+  define: {
+    __filename: "import.meta.filename",
+    __dirname: "import.meta.dirname",
+  },
   banner: VERCEL_BANNER,
   footer: VERCEL_FOOTER,
   outputPreamble: VERCEL_REQUIRE_SHIM,

@@ -539,6 +539,7 @@ export function createBundler(opts: BundlerOptions): Bundler {
         platform: profile.platform,
         conditions: [...profile.conditions],
         ...(profile.external ? { external: [...profile.external] } : {}),
+      ...(profile.define ? { define: { ...profile.define } } : {}),
         banner: { js: profile.banner },
         footer: { js: profile.footer },
         sourcemap,
@@ -674,6 +675,7 @@ export async function bundleAllChunked(
       // specifiers are never resolved (e.g. optional native deps a library
       // require()s behind a try/catch).
       ...(profile.external ? { external: [...profile.external] } : {}),
+      ...(profile.define ? { define: { ...profile.define } } : {}),
       sourcemap,
       minify: opts.minify ?? false,
       treeShaking: true,
@@ -849,6 +851,7 @@ export async function bundleSharedModule(opts: {
     platform: profile.platform,
     conditions: [...profile.conditions],
     ...(profile.external ? { external: [...profile.external] } : {}),
+      ...(profile.define ? { define: { ...profile.define } } : {}),
     sourcemap: false,
     minify: opts.minify ?? false,
     treeShaking: true,

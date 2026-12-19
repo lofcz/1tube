@@ -108,3 +108,44 @@ test("Vercel bundles npm subpaths under builtin names and runs them in Node", as
   assertEquals(exitCode, 0, stderr);
   assertEquals(JSON.parse(stdout), ["npm-process", "npm-process-browser", "npm-assert", "function", "function", "function"]);
 });
+
+test("Vercel bundles give a CommonJS package its __filename and __dirname", async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "1tube-cjs-paths-")));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  // What a compiler bundled into a function does at load: TypeScript reads both.
+  await write(join(dir, "node_modules", "where", "package.json"),
+    JSON.stringify({ name: "where", version: "1.0.0", main: "index.js" }));
+  await write(join(dir, "node_modules", "where", "index.js"),
+    "module.exports = { file: __filename, dir: __dirname };\n");
+  await write(join(dir, "functions", "paths", "index.ts"),
+    'import where from "where";\nconsole.log("WHERE " + JSON.stringify(where));\n');
+
+  const out = join(dir, "out");
+  await bundleAllChunked({
+    inputs: [{ name: "paths", entrypoint: join(dir, "functions", "paths", "index.ts") }],
+    outDir: out,
+    profile: VERCEL_PROFILE,
+    sourcemap: false,
+  });
+  const scripts: string[] = [];
+  const walk = async (d: string) => {
+    for (const e of await readdir(d, { withFileTypes: true })) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (p.endsWith(".js")) scripts.push(p);
+    }
+  };
+  await walk(out);
+  let where: { file: string; dir: string } | undefined;
+  let errors = "";
+  for (const script of scripts) {
+    const run = Bun.spawn(["node", "--input-type=module", "-e", "await import(" + JSON.stringify(script) + ")"], { stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr] = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited]);
+    const line = stdout.split("\n").find((one) => one.startsWith("WHERE "));
+    if (line) where = JSON.parse(line.slice(6));
+    else errors += stderr.slice(0, 300);
+  }
+  assert(where !== undefined, "the package loaded: " + errors);
+  assert(where!.file.startsWith(out) && where!.file.endsWith(".js"), "__filename is the output file: " + where!.file);
+  assertEquals(where!.dir, dirname(where!.file));
+});

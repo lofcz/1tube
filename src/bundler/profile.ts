@@ -51,6 +51,12 @@ export interface BundleProfile {
    */
   readonly external?: readonly string[];
   /**
+   * esbuild `define`: free identifiers replaced when bundling. The Node target
+   * gives CommonJS packages their `__filename` and `__dirname` this way: every
+   * output is an ES module, which has neither.
+   */
+  readonly define?: Readonly<Record<string, string>>;
+  /**
    * esbuild plugins registered BEFORE the compat plugin, so they win for the
    * specifiers they claim (e.g. externalising Node builtins for the Node
    * target). Most profiles need none.
