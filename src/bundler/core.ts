@@ -50,6 +50,7 @@ import {
 } from "../backends/workerd/shared-runtime.ts";
 import { cjsDynamicImportPlugin } from "./cjs-dynamic-import.ts";
 import type { BundleProfile } from "./profile.ts";
+import { replaceSourceMapDirective } from "./source-map-directive.ts";
 
 export type { BundleProfile };
 
@@ -482,7 +483,9 @@ async function minifyOutputFile(
   if (sourcemap === "linked" && result.map) {
     const mapPath = `${path}.map`;
     await writeFile(mapPath, result.map);
-    code = code.replace(/\n?\/\/# sourceMappingURL=.*$/m, "");
+    // Only a directive on the last line is replaced: the same characters
+    // inside the program are a string of its own (source-map-directive.ts).
+    code = replaceSourceMapDirective(code, "").trimEnd();
     code += `\n//# sourceMappingURL=${mapPath.split(/[\\/]/).pop()}\n`;
   }
   await writeFile(path, code);
