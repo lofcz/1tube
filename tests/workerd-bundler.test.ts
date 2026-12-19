@@ -1,12 +1,9 @@
 /**
  * Tests for the workerd backend bundler.
  *
- * These are not mocked — they invoke esbuild against the real playground
+ * These are not mocked — they run the bundler against the real playground
  * fixtures, then either inspect the produced bundle text or import it as
  * an ESM module to exercise the workerd `default.fetch(...)` entrypoint.
- *
- * One esbuild worker is shared across the whole file because esbuild's
- * `stop()` is process-global; we tear it down once in a final cleanup test.
  *
  * The "env shim works at runtime" assertion lives in the workerd e2e test
  * (M1) — the shim defers to any pre-existing `globalThis.Deno` and its
@@ -25,7 +22,6 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import * as esbuild from "esbuild";
 import {
   type Bundler,
   createBundler,
@@ -38,20 +34,9 @@ const PROJECT_ROOT = resolvePath(fileURLToPath(new URL("..", import.meta.url)));
 const PLAYGROUND = join(PROJECT_ROOT, "playground");
 const DENO_JSON = join(PROJECT_ROOT, "deno.json");
 
-// Single bundler per process — esbuild's worker is global. Each test gets
-// its own outDir so results don't collide.
-let _shared: Bundler | null = null;
+// Each test gets its own outDir so results don't collide. The factory is
+// cheap (closures only).
 function sharedBundler(outDir: string): Bundler {
-  if (!_shared) {
-    _shared = createBundler({
-      profile: WORKERD_PROFILE,
-      outDir,
-      configPath: DENO_JSON,
-    });
-    return _shared;
-  }
-  // Re-create with a different outDir but reuse esbuild's global state by
-  // not calling stop on the old one. The factory is cheap (closures only).
   return createBundler({
     profile: WORKERD_PROFILE,
     outDir,
@@ -61,7 +46,7 @@ function sharedBundler(outDir: string): Bundler {
 
 // Bundling the playground may first `bun install` its npm: deps into the
 // managed store, which easily exceeds bun:test's 5s default. A timed-out test
-// also gets its child processes (esbuild's service, bun install) killed,
+// also gets its child processes (bun install) killed,
 // which would cascade into every later test — so be generous.
 const BUNDLE_TIMEOUT_MS = 180_000;
 
@@ -169,8 +154,11 @@ test(
 
 test("workerd-bundler: restores the gateway URL without consuming the request body", async () => {
   const outDir = await makeOutDir("request-url");
+  // The source has a directory of its own: next to the bundle, `probe.ts`
+  // would answer this process's import of `probe.js`.
+  const sourceDir = await makeOutDir("request-url-src");
   try {
-    const entrypoint = join(outDir, "probe.ts");
+    const entrypoint = join(sourceDir, "probe.ts");
     await writeFile(entrypoint, `
       globalThis.__edgeFunctionRegistry.register(async req => Response.json({
         url: req.url, method: req.method, body: await req.text(),
@@ -194,6 +182,7 @@ test("workerd-bundler: restores the gateway URL without consuming the request bo
     });
   } finally {
     await rm(outDir, { recursive: true, force: true });
+    await rm(sourceDir, { recursive: true, force: true });
   }
 }, BUNDLE_TIMEOUT_MS);
 
@@ -398,10 +387,8 @@ test(
       const outDir = await makeOutDir("bad");
       try {
         const bundler = sharedBundler(outDir);
-        // esbuild itself throws an aggregate `Error: Build failed with N error(s)`
-        // when bundle() encounters errors with `logLevel: silent`. We don't
-        // wrap that — surfacing the original message preserves location info.
-        // The assertion just confirms the error mentions the missing module.
+        // The error carries every message of the failed build with its
+        // location. The assertion confirms it mentions the missing module.
         await assertRejects(
           () =>
             bundler.bundle({
@@ -435,18 +422,6 @@ test(
     for (const i of inputs) {
       assert((await stat(i.entrypoint)).isFile());
     }
-  },
-  BUNDLE_TIMEOUT_MS,
-);
-
-// MUST be the last test in the file — esbuild's worker is global and
-// stop() is one-shot. Running this earlier would tear down the worker
-// other tests still need.
-test(
-  "workerd-bundler: shutdown releases the esbuild worker",
-  async () => {
-    await esbuild.stop();
-    _shared = null;
   },
   BUNDLE_TIMEOUT_MS,
 );

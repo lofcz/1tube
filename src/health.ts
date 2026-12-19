@@ -82,7 +82,7 @@ export type WorkerdHealthProvider = () => {
    */
   last_reload_duration_ms: number | null;
   /**
-   * Per-function esbuild output size in bytes. Lets ops eyeball
+   * Per-function bundle size in bytes. Lets ops eyeball
    * which function ballooned without scraping /metrics. Updated on
    * every successful boot/reload.
    */

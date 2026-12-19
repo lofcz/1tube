@@ -379,7 +379,7 @@ export function getPrometheusMetrics(extras?: PrometheusExtras): string {
     }
     if (Object.keys(w.bundle_bytes).length > 0) {
       lines.push(
-        "# HELP onetube_workerd_bundle_bytes esbuild output size per function bundle",
+        "# HELP onetube_workerd_bundle_bytes output size per function bundle",
       );
       lines.push("# TYPE onetube_workerd_bundle_bytes gauge");
       for (const [name, bytes] of Object.entries(w.bundle_bytes)) {

@@ -13,7 +13,11 @@ import { dirname, join } from "node:path";
 import { assert, assertEquals } from "./_assert.ts";
 import { bundleAllChunked } from "../src/bundler/core.ts";
 import { VERCEL_PROFILE } from "../src/backends/vercel/bundle-profile.ts";
-import { replaceSourceMapDirective, trailingSourceMapDirective } from "../src/bundler/source-map-directive.ts";
+import {
+  replaceSourceMapDirective,
+  trailingSourceMapDirective,
+  withoutSourceMapReference,
+} from "../src/bundler/source-map-directive.ts";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -37,6 +41,23 @@ test("source-map directive: only the last line of a file is one", () => {
   assertEquals(replaceSourceMapDirective(program + "\n" + directive + "p.js.map\n", ""), program + "\n");
 });
 
+test("source-map reference: the directive and the debug id above it are not part of the program", () => {
+  const directive = "//# sourceMappingURL=a.js.map";
+  const debugId = "//# debugId=0123456789ABCDEF0123456789ABCDEF";
+  assertEquals(withoutSourceMapReference("a;\n\n" + debugId + "\n" + directive + "\n").trim(), "a;");
+  assertEquals(withoutSourceMapReference("a;\n" + directive + "\n").trim(), "a;");
+  assertEquals(withoutSourceMapReference("a;\n" + debugId + "\n").trim(), "a;");
+  // Two builds of one program differ only in these lines.
+  assertEquals(
+    withoutSourceMapReference("a;\n\n" + debugId + "\n" + directive + "\n"),
+    withoutSourceMapReference("a;\n\n//# debugId=FEDCBA9876543210FEDCBA9876543210\n//# sourceMappingURL=renamed.js.map\n"),
+  );
+  // Inside the program the same characters are a string of its own.
+  const program = 'const s="' + debugId + '";b();';
+  assertEquals(withoutSourceMapReference(program), program);
+  assertEquals(withoutSourceMapReference(program + "\n" + debugId + "\n" + directive).trim(), program);
+});
+
 test("bundler: a string that looks like a source-map directive survives minify with linked maps", async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "1tube-sourcemap-directive-")));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -44,7 +65,7 @@ test("bundler: a string that looks like a source-map directive survives minify w
   await mkdir(dirname(entry), { recursive: true });
   await writeFile(
     entry,
-    'export function footer(name: string): string {\n  return "//# sourceMappingURL=" + name + ".map";\n}\nexport const after = "still here after the literal";\n',
+    'export function footer(name: string): string {\n  return "//# sourceMappingURL=" + name + ".map";\n}\nconsole.log(footer("x"), "still here after the literal");\n',
   );
 
   const out = join(dir, "out");

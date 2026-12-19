@@ -11,6 +11,10 @@
  *      install them in one batch BEFORE importing (the compat plugin's
  *      resolver is synchronous and would otherwise block per package).
  *
+ * A worker reference (`./x.ts?worker&url`, compat/worker-reference.ts) is an
+ * edge like any import: the worker's file is part of the function's graph,
+ * and is remembered as one of its workers.
+ *
  * Only local files are walked. Imports are discovered with
  * `Bun.Transpiler#scanImports` (the same scanner Bun's bundler uses), and
  * resolved with Bun's resolver after import-map rewriting. Anything under
@@ -33,6 +37,7 @@ import {
   packageKey,
   parsePackageSpecifier,
 } from "../../compat/specifiers.ts";
+import { isWorkerFilePath, workerReferencePath } from "../../compat/worker-reference.ts";
 
 export { fileURLToPath, pathToFileURL };
 
@@ -59,6 +64,8 @@ export interface DepGraph {
   packagesFor(name: string): readonly PackageRequest[];
   /** Remote (`https:`) modules imported directly from local files. */
   remotesFor(name: string): readonly string[];
+  /** Absolute paths of the modules `name`'s local files start as workers. */
+  workersFor(name: string): readonly string[];
   /** Total number of distinct local files tracked. */
   readonly size: number;
 }
@@ -70,12 +77,15 @@ interface ParsedFile {
   files: string[];
   packages: PackageRequest[];
   remotes: string[];
+  /** Resolved paths of the modules this file references as workers. */
+  workers: string[];
 }
 
 interface FunctionGraph {
   files: Set<string>;
   packages: Map<string, PackageRequest>;
   remotes: Set<string>;
+  workers: Set<string>;
 }
 
 const LOADERS: Record<string, "ts" | "tsx" | "js" | "jsx"> = {
@@ -127,10 +137,21 @@ export function createDepGraph(options: DepGraphOptions = {}): DepGraph {
   function classify(
     spec: string,
     importer: string,
-    out: { files: string[]; packages: PackageRequest[]; remotes: string[] },
+    out: { files: string[]; packages: PackageRequest[]; remotes: string[]; workers: string[] },
     depth = 0,
   ): void {
     if (depth > 4) return;
+    const worker = workerReferencePath(spec);
+    if (worker !== null) {
+      // Anything but a file path is refused where the reference is resolved.
+      if (!isWorkerFilePath(worker)) return;
+      const before = out.files.length;
+      classify(worker, importer, out, depth + 1);
+      // The worker's file is walked like an imported one, so what it imports
+      // is installed and watched with the rest of the function.
+      for (const file of out.files.slice(before)) out.workers.push(file);
+      return;
+    }
     if (spec.startsWith("node:") || spec.startsWith("bun:")) return;
     const pkg = parsePackageSpecifier(spec);
     if (pkg) {
@@ -189,6 +210,7 @@ export function createDepGraph(options: DepGraphOptions = {}): DepGraph {
       files: [],
       packages: [],
       remotes: [],
+      workers: [],
     };
     if (transpiler) {
       try {
@@ -223,6 +245,7 @@ export function createDepGraph(options: DepGraphOptions = {}): DepGraph {
       files: new Set([entry]),
       packages: new Map(),
       remotes: new Set(),
+      workers: new Set(),
     };
     let frontier = [entry];
     while (frontier.length > 0) {
@@ -232,6 +255,7 @@ export function createDepGraph(options: DepGraphOptions = {}): DepGraph {
         if (!r) continue;
         for (const pkg of r.packages) g.packages.set(packageKey(pkg), pkg);
         for (const url of r.remotes) g.remotes.add(url);
+        for (const worker of r.workers) g.workers.add(worker);
         for (const f of r.files) {
           if (g.files.has(f)) continue;
           g.files.add(f);
@@ -302,6 +326,9 @@ export function createDepGraph(options: DepGraphOptions = {}): DepGraph {
     },
     remotesFor(name) {
       return [...(perName.get(name)?.remotes ?? [])];
+    },
+    workersFor(name) {
+      return [...(perName.get(name)?.workers ?? [])];
     },
     get size() {
       return reverse.size;

@@ -135,7 +135,7 @@ public static class OneTubeExtensions
             // Boot prebuilt dir order of precedence:
             //   1. state.json.current (managed by supervisor)
             //   2. OneTubeOptions.PrebuiltDir (cold install / dev)
-            //   3. null (gateway runs without a prebuilt — esbuild on boot)
+            //   3. null (gateway runs without a prebuilt — it bundles on boot)
             var bootPrebuilt = supervisor.BootPrebuiltDir ?? oneTubeOpts.PrebuiltDir;
             var slot = new GatewaySlot("active", oneTubeOpts.Port, bootPrebuilt);
             return new GatewayHostService(oneTubeOpts, slot, logger, secretsProvider);

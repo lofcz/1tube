@@ -14,12 +14,12 @@
  *      authenticated and rate-limited by the gateway — to the right
  *      workerd socket, injecting the `X-1tube-Auth-*` headers the
  *      bundle wrapper reads when reconstructing `AuthContext`.
- *   4. `stop()` tears down workerd and disposes the bundler. Called
- *      from the gateway's signal handlers.
+ *   4. `stop()` tears down workerd. Called from the gateway's signal
+ *      handlers.
  *
  * The cache layout under `<cacheDir>/`:
  *
- *     <name>.js          — esbuild bundle
+ *     <name>.js          — function bundle
  *     <name>.js.map      — sourcemap (when enabled)
  *     config.capnp       — generated workerd config
  *     .gitignore         — forces the dir to be ignored by git
@@ -167,15 +167,13 @@ export interface WorkerdBackendOptions {
    */
   only?: readonly string[];
   /**
-   * When set, boot in **prebuilt mode**: skip esbuild entirely and read
+   * When set, boot in **prebuilt mode**: skip bundling entirely and read
    * the function set from `<prebuiltDir>/manifest.json`. The bundles
    * are expected to already exist on disk next to the manifest, exactly
    * as written by `1tube build --out <prebuiltDir>`.
    *
-   * In this mode `functionsDir` is ignored, no bundler is created (so
-   * the operator does not need esbuild's worker subprocess on the box),
-   * and runtime reloads compose the sealed artifact with admin
-   * overlays. HMR must not be enabled by the gateway when this is set.
+   * In this mode `functionsDir` is ignored, no bundler is created, and
+   * runtime reloads compose the sealed artifact with admin overlays. HMR must not be enabled by the gateway when this is set.
    *
    * Bundle integrity is verified against the manifest's recorded
    * sha-256 at boot, so a tampered bundle fails fast with a clear
@@ -353,7 +351,7 @@ export interface WorkerdBackend {
    */
   readonly manifests: ReadonlyMap<string, FunctionManifest>;
   /**
-   * Per-function bundle size in bytes (esbuild output). Updated on every
+   * Per-function bundle size in bytes. Updated on every
    * successful reload — passthrough functions keep their previous byte
    * count rather than getting a misleading 0. Surfaced on /metrics so
    * operators can spot a function whose bundle just doubled and on
@@ -377,7 +375,7 @@ export interface WorkerdBackend {
   createEditableFunction(name: string): Promise<EditableSourceResponse>;
   deleteEditableFunction(name: string): Promise<WorkerdReloadResult>;
   revertEditableFunction(name: string): Promise<WorkerdReloadResult>;
-  /** Tear down workerd and dispose esbuild's worker. Idempotent. */
+  /** Tear down workerd. Idempotent. */
   stop(): Promise<void>;
 }
 
@@ -972,8 +970,8 @@ export function createWorkerdBackend(
    *   workerd. The bundler is created here and lives in the closure
    *   for the lifetime of the backend.
    *
-   * - On reload (`gen>0`): re-uses the existing bundler so esbuild's
-   *   worker subprocess (and the warmed-up compat dependency store) survives.
+   * - On reload (`gen>0`): re-uses the existing bundler, and with it the
+   *   warmed-up compat dependency store.
    *   Re-bundles only the functions in `rebundleOnly` when provided;
    *   any other function keeps its on-disk bundle from the previous
    *   generation, which the new workerd reads fresh at boot.
@@ -1197,17 +1195,9 @@ export function createWorkerdBackend(
         ? inputs.filter((i) => !rebundleSet.has(i.name))
         : [];
 
-      try {
-        bundleResults = await bundler.bundleAll(toBundle, {
-          concurrency: opts.bundleConcurrency ?? 4,
-        });
-      } catch (err) {
-        // On initial boot the caller will dispose the bundler and the
-        // backend never reaches a "started" state. On reload we leave
-        // the bundler alive so the next save can retry without
-        // re-spawning the esbuild worker.
-        throw err;
-      }
+      bundleResults = await bundler.bundleAll(toBundle, {
+        concurrency: opts.bundleConcurrency ?? 4,
+      });
       rebundledNames = toBundle.map((i) => i.name);
 
       // Synthesise minimal results for unchanged functions so capnp
@@ -1600,9 +1590,8 @@ export function createWorkerdBackend(
     try {
       await newProcess.start();
     } catch (err) {
-      // Boot failed. On initial start the caller will dispose the
-      // bundler. On reload we leave the bundler alive so subsequent
-      // saves can retry quickly.
+      // Boot failed. On initial start the caller drops the bundler. On
+      // reload the bundler stays so subsequent saves can retry quickly.
       throw err;
     }
 
@@ -2003,11 +1992,8 @@ export function createWorkerdBackend(
         if (result.process) wireCrashHandler(result.process);
       } catch (err) {
         // Initial boot failed — we never reached a started state, so
-        // tear down whatever we did create (the bundler) and rethrow.
-        if (bundler) {
-          await bundler.dispose().catch(() => {});
-          bundler = null;
-        }
+        // tear down whatever we did create and rethrow.
+        bundler = null;
         if (sharedRuntime) {
           await sharedRuntime.stop().catch(() => {});
           sharedRuntime = null;
@@ -2122,12 +2108,6 @@ export function createWorkerdBackend(
       } finally {
         if (sharedRuntime) {
           await sharedRuntime.stop().catch(() => {});
-        }
-        if (bundler) {
-          await bundler.dispose().catch(() => {});
-        }
-        if (overlayBundler && overlayBundler !== bundler) {
-          await overlayBundler.dispose().catch(() => {});
         }
         sharedRuntime = null;
         bundler = null;

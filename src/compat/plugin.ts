@@ -8,6 +8,7 @@
  *   import-map aliases    → deno.json `imports` / `scopes` (import-map.ts)
  *   shared modules        → the gateway-owned singleton (shared-runtime.ts)
  *   shared dependencies   → one package instance for all functions (shared-deps.ts)
+ *   worker references     → the URL of the worker's module (worker-reference.ts)
  *
  * All of it happens at resolve time. Bun hands every import to a runtime
  * plugin's `onResolve` — bare, relative and scheme-prefixed alike — so an
@@ -36,6 +37,7 @@ import {
   parseNpmSpecifier,
   parsePackageSpecifier,
 } from "./specifiers.ts";
+import { installWorkerReferences } from "./worker-reference.ts";
 
 /** Namespace for modules the remote cache serves. */
 const REMOTE_NS = "1tube-remote";
@@ -312,6 +314,8 @@ function stubSource(registryKey: string, key: string, names: readonly string[]):
 export function installCompatPlugin(): void {
   if (installed) return;
   installed = true;
+  // Registered first: a worker reference is answered before any redirect.
+  installWorkerReferences();
   Bun.plugin({
     name: "1tube-deno-compat",
     setup(build) {

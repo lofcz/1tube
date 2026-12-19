@@ -35,6 +35,9 @@
       "import": "./dist/test/node.js",
       "default": "./dist/test/node.js"
     },
+    "./worker": {
+      "types": "./worker.d.ts"
+    },
     "./eslint-plugin": "./eslint-plugin.js",
     "./package.json": "./package.json"
   },
@@ -43,6 +46,7 @@
   },
   "files": [
     "eslint-plugin.js",
+    "worker.d.ts",
     "dist",
     "drizzle",
     "scripts/npm-cli.js",
@@ -73,7 +77,6 @@
     "cjs-module-lexer": "^2.2.1",
     "drizzle-orm": "1.0.0-rc.4",
     "es-module-lexer": "^2",
-    "esbuild": "^0.28.1",
     "hono": "^4.12.30"
   },
   "devDependencies": {

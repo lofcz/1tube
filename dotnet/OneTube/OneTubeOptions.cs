@@ -140,7 +140,7 @@ public sealed class OneTubeOptions
     /// <summary>
     /// When set, points at a directory produced by
     /// <c>1tube build --out</c>. The gateway boots from the prebuilt
-    /// bundles + manifest and never invokes esbuild. Implies
+    /// bundles + manifest and never bundles anything itself. Implies
     /// <see cref="OneTubeBackend.Workerd"/>.
     /// </summary>
     public string? PrebuiltDir { get; set; }

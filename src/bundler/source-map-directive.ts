@@ -1,8 +1,32 @@
 const DIRECTIVE = "//# sourceMappingURL=";
+const DEBUG_ID = "//# debugId=";
 
 function isBlank(code: number): boolean {
   // Line feed, carriage return, space, tab.
   return code === 10 || code === 13 || code === 32 || code === 9;
+}
+
+/** The last line of `code`, apart from blank space after it, when it starts with `prefix`. */
+function trailingLine(
+  code: string,
+  prefix: string,
+): { start: number; end: number } | null {
+  let end = code.length;
+  while (end > 0 && isBlank(code.charCodeAt(end - 1))) end--;
+  const start = code.lastIndexOf("\n", end - 1) + 1;
+  return code.startsWith(prefix, start) ? { start, end } : null;
+}
+
+/** `code` with the line at `at`, and the line break before it, replaced by `replacement`. */
+function replaceLine(
+  code: string,
+  at: { start: number; end: number },
+  replacement: string,
+): string {
+  const from = at.start > 0 && code[at.start - 1] === "\n"
+    ? at.start - 1
+    : at.start;
+  return code.slice(0, from) + replacement + code.slice(at.end);
 }
 
 /**
@@ -16,10 +40,7 @@ function isBlank(code: number): boolean {
 export function trailingSourceMapDirective(
   code: string,
 ): { start: number; end: number } | null {
-  let end = code.length;
-  while (end > 0 && isBlank(code.charCodeAt(end - 1))) end--;
-  const start = code.lastIndexOf("\n", end - 1) + 1;
-  return code.startsWith(DIRECTIVE, start) ? { start, end } : null;
+  return trailingLine(code, DIRECTIVE);
 }
 
 /**
@@ -31,9 +52,17 @@ export function replaceSourceMapDirective(
   replacement: string,
 ): string {
   const at = trailingSourceMapDirective(code);
-  if (!at) return code;
-  const from = at.start > 0 && code[at.start - 1] === "\n"
-    ? at.start - 1
-    : at.start;
-  return code.slice(0, from) + replacement + code.slice(at.end);
+  return at ? replaceLine(code, at, replacement) : code;
+}
+
+/**
+ * `code` without the lines that tie it to its source map: the directive that
+ * names the map file and, above it, the debug id the bundler derives from the
+ * map. Both describe the map, which holds the paths of the sources, so the
+ * same program built in another place has different ones.
+ */
+export function withoutSourceMapReference(code: string): string {
+  const withoutDirective = replaceSourceMapDirective(code, "\n");
+  const debugId = trailingLine(withoutDirective, DEBUG_ID);
+  return debugId ? replaceLine(withoutDirective, debugId, "\n") : withoutDirective;
 }

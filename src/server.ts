@@ -273,7 +273,7 @@ interface CliOpts {
   workerdExperimental?: boolean;
   /**
    * Path to a `1tube build`-produced artifact directory. When set,
-   * the workerd backend skips esbuild entirely and serves the
+   * the workerd backend skips bundling entirely and serves the
    * pre-bundled functions found inside. HMR is rejected and `--functions`
    * is ignored — a prebuilt deploy is sealed by design.
    *

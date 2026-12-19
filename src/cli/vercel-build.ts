@@ -11,9 +11,10 @@
  *         functions/v1/<name>.func/
  *           .vc-config.json        — runtime + handler + streaming/maxDuration
  *           package.json           — { "type": "module" } so .js is treated ESM
- *           functions/<name>.js    — esbuild entry (the Vercel Node handler)
+ *           functions/<name>.js    — entry module (the Vercel Node handler)
  *           chunks/<hash>.js       — shared ESM chunks (hard-linked into each
  *                                    function; copied where a link is refused)
+ *           workers/<name>.js      — entries of the worker threads it starts
  *
  * A function placed at `functions/functions/v1/<name>.func` is served by Vercel
  * at the route `/functions/v1/<name>` — matching the path shape the frontend
@@ -57,19 +58,17 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import {
   bundleAllChunked,
   type ChunkedBundleAllResult,
-  DEFAULT_ESBUILD_TARGET,
   discoverEntrypoints,
-  disposeBundlerResources,
 } from "../bundler/core.ts";
 import { VERCEL_PROFILE } from "../backends/vercel/bundle-profile.ts";
 import { captureDeclaredServeConfigs } from "../backends/vercel/capture-config.ts";
 import { loadManifest } from "../manifest.ts";
 import { resolveDenoConfigPath } from "./deno-config.ts";
+import { removedBuildFlag } from "./removed-flags.ts";
 
 /** Default Vercel managed Node runtime for emitted functions. */
 const DEFAULT_RUNTIME = "nodejs24.x";
@@ -95,10 +94,6 @@ export interface VercelBuildOptions {
   only?: readonly string[];
   /** Sourcemap mode. Defaults to "linked". */
   sourcemap?: boolean | "linked" | "inline";
-  /** Minify bundles. Defaults to false. */
-  minify?: boolean;
-  /** ECMAScript target forwarded to esbuild. Defaults to {@link DEFAULT_ESBUILD_TARGET}. */
-  esbuildTarget?: string | string[];
   /** Route prefix under `functions/`. Defaults to "functions/v1". */
   pathPrefix?: string;
   /** Vercel runtime identifier. Defaults to "nodejs24.x". */
@@ -421,7 +416,7 @@ async function mergeSubpathRoutes(
   return { created, routeCount: subpathRoutes.length };
 }
 
-async function buildVercelOnce(
+export async function buildVercel(
   opts: VercelBuildOptions,
 ): Promise<VercelBuildResult> {
   const startedAt = performance.now();
@@ -459,8 +454,19 @@ async function buildVercelOnce(
   // module files into its own `.func` directory. Staging keeps the chunk
   // graph intact (shared chunks are emitted once) while letting us place the
   // reachable set per function so each `.func` is self-contained.
-  const stageDir = await mkdtemp(join(tmpdir(), "1tube-vercel-"));
+  //
+  // The staging dir is outside the output, which holds nothing but what the
+  // Build Output API defines. It stands beside the output directory and
+  // repeats the path from there to a `.func` directory, so a staged file is
+  // as deep, below the same directories, as each of its placements: a source
+  // map names its sources relative to itself, and those paths hold wherever
+  // the map is placed.
+  const functionsRoot = join(outDir, "functions", ...pathPrefix.split("/"));
+  await ensureDir(dirname(outDir));
+  const stageRoot = await mkdtemp(join(dirname(outDir), ".1tube-vercel-"));
+  const stageDir = join(stageRoot, relative(outDir, functionsRoot), "stage.func");
   try {
+    await ensureDir(stageDir);
     opts.onProgress?.({ phase: "bundle-start", functions: inputs.length });
     const bundleStart = performance.now();
     const chunked: ChunkedBundleAllResult = await bundleAllChunked({
@@ -469,8 +475,6 @@ async function buildVercelOnce(
       profile: VERCEL_PROFILE,
       ...(opts.configPath ? { configPath: opts.configPath } : {}),
       sourcemap,
-      minify: opts.minify ?? false,
-      ...(opts.esbuildTarget ? { esbuildTarget: opts.esbuildTarget } : {}),
     });
     opts.onProgress?.({
       phase: "bundle-complete",
@@ -492,13 +496,11 @@ async function buildVercelOnce(
       },
     );
 
-    const functionsRoot = join(outDir, "functions", ...pathPrefix.split("/"));
     const entries: VercelFunctionEntry[] = [];
 
     // A chunk reachable from N functions would otherwise be written N times.
     // Link each staged file into place, and link later placements to the
-    // first one: the staging dir can sit on another device than the output
-    // (a tmpfs `/tmp`), where only links between `.func` dirs succeed.
+    // first one, which outlives the staging dir.
     // Functions are emitted several at a time, so the first placement of a
     // file can still be in flight when another function needs it; that one
     // waits for it rather than placing the file a second time.
@@ -586,7 +588,7 @@ async function buildVercelOnce(
         JSON.stringify(vcConfig, null, 2) + "\n",
       );
       // package.json with type:module so Vercel's Node launcher loads the
-      // emitted `.js` files as ESM (esbuild output uses import/export).
+      // emitted `.js` files as ESM (the bundles use import/export).
       await writeFile(
         join(funcDir, "package.json"),
         JSON.stringify({ type: "module" }, null, 2) + "\n",
@@ -654,19 +656,7 @@ async function buildVercelOnce(
       durationMs: performance.now() - startedAt,
     };
   } finally {
-    await removeDirIfExists(stageDir);
-  }
-}
-
-export async function buildVercel(
-  opts: VercelBuildOptions,
-): Promise<VercelBuildResult> {
-  try {
-    return await buildVercelOnce(opts);
-  } finally {
-    // Always release esbuild's worker subprocess — on Windows it otherwise
-    // lingers and blocks deletion of the staging dir / output.
-    await disposeBundlerResources().catch(() => {});
+    await removeDirIfExists(stageRoot);
   }
 }
 
@@ -678,7 +668,6 @@ export async function buildVercel(
  *   --out <path>           Build Output API root (default ./.vercel/output)
  *   --only A,B,C           build a subset of functions
  *   --sourcemap none|linked|inline   (default: linked)
- *   --minify               minify bundles
  *   --no-link-files        write every module file as a copy (no hard links)
  *   --path-prefix <p>      route prefix under functions/ (default functions/v1)
  *   --runtime <id>         Vercel runtime (default nodejs24.x)
@@ -694,9 +683,7 @@ export async function runVercelBuild(args: string[]): Promise<number> {
   let outDir = "./.vercel/output";
   let only: string[] | undefined;
   let sourcemap: boolean | "linked" | "inline" = "linked";
-  let minify = false;
   let linkFiles = true;
-  let esbuildTarget: string | undefined;
   let pathPrefix = DEFAULT_PATH_PREFIX;
   let runtime = DEFAULT_RUNTIME;
   let defaultMaxDuration = DEFAULT_MAX_DURATION;
@@ -731,14 +718,11 @@ export async function runVercelBuild(args: string[]): Promise<number> {
         console.error(`[1tube vercel-build] unknown --sourcemap value: ${v}`);
         return 2;
       }
-    } else if (a === "--minify") {
-      minify = true;
+    } else if (removedBuildFlag(a)) {
+      console.error(`[1tube vercel-build] ${removedBuildFlag(a)}`);
+      return 2;
     } else if (a === "--no-link-files") {
       linkFiles = false;
-    } else if (a === "--ecma-target" && args[i + 1]) {
-      esbuildTarget = args[++i];
-    } else if (a.startsWith("--ecma-target=")) {
-      esbuildTarget = a.slice("--ecma-target=".length);
     } else if (a === "--path-prefix" && args[i + 1]) {
       pathPrefix = args[++i];
     } else if (a.startsWith("--path-prefix=")) {
@@ -824,9 +808,7 @@ export async function runVercelBuild(args: string[]): Promise<number> {
       ...(configPath ? { configPath } : {}),
       ...(only ? { only } : {}),
       sourcemap,
-      minify,
       linkFiles,
-      ...(esbuildTarget ? { esbuildTarget } : {}),
       pathPrefix,
       runtime,
       defaultMaxDuration,
@@ -895,12 +877,9 @@ Options:
   -o, --out <path>           Build Output root (default: ./.vercel/output)
       --only A,B,C           Build only the named subset
       --sourcemap MODE       none | linked (default) | inline
-      --minify               Minify bundles
       --no-link-files        Write every module file as a copy. By default a
                              file shared by several functions is hard-linked
                              (copied where the filesystem refuses a link).
-      --ecma-target TARGET   esbuild syntax target, e.g. es2024 | esnext
-                             (default: ${DEFAULT_ESBUILD_TARGET})
       --path-prefix <p>      Route prefix under functions/ (default: functions/v1)
       --runtime <id>         Vercel runtime (default: nodejs24.x)
       --max-duration <s>     Fallback maxDuration seconds when a function

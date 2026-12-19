@@ -2,12 +2,12 @@
  * `1tube build` — compile the workerd backend into a sealed artifact.
  *
  * Produces a self-contained `dist/` directory that `1tube serve --prebuilt
- * dist/` can boot with zero esbuild on the critical path:
+ * dist/` can boot with no bundling on the critical path:
  *
  *     dist/
  *       manifest.json         — index of bundles, hashes, per-fn FunctionManifest
  *       functions/
- *         <name>.js           — esbuild output, one file per function
+ *         <name>.js           — entry module, one file per function
  *         <name>.js.map       — sourcemap (linked) when --sourcemap is on
  *       README.txt            — operator-facing "this dir is generated" note
  *       .gitignore            — defence-in-depth so the dir doesn't get committed
@@ -50,10 +50,8 @@ import {
 import {
   bundleAllChunked,
   bundleSharedModule,
-  DEFAULT_ESBUILD_TARGET,
   discoverEntrypoints,
   discoverSharedModules,
-  disposeBundlerResources,
 } from "../bundler/core.ts";
 import { WORKERD_PROFILE } from "../backends/workerd/bundle-profile.ts";
 import { loadManifest } from "../manifest.ts";
@@ -66,6 +64,7 @@ import {
 } from "../backends/workerd/prebuilt.ts";
 import { VERSION } from "../version.ts";
 import { resolveDenoConfigPath } from "./deno-config.ts";
+import { removedBuildFlag } from "./removed-flags.ts";
 
 export { PREBUILT_SCHEMA, type PrebuiltManifest };
 
@@ -78,10 +77,6 @@ export interface BuildOptions {
   only?: readonly string[];
   /** Sourcemap mode. Defaults to "linked" — prod-style debugging without bloat. */
   sourcemap?: boolean | "linked" | "inline";
-  /** Minify bundles. Defaults to false. */
-  minify?: boolean;
-  /** ECMAScript target forwarded to esbuild. Defaults to {@link DEFAULT_ESBUILD_TARGET}. */
-  esbuildTarget?: string | string[];
   /** Bundler concurrency. Defaults to 4. */
   concurrency?: number;
   /** Compat date baked into the manifest. */
@@ -100,18 +95,6 @@ export interface BuildResult {
   manifest: PrebuiltManifest;
   outDir: string;
   durationMs: number;
-  entryMinification: {
-    preBytes: number;
-    postBytes: number;
-  };
-  chunkMinification: {
-    preBytes: number;
-    postBytes: number;
-  };
-  sharedMinification: {
-    preBytes: number;
-    postBytes: number;
-  };
 }
 
 export type BuildProgress =
@@ -121,10 +104,8 @@ export type BuildProgress =
     functions: number;
     chunks: number;
     durationMs: number;
-    entryPreBytes: number;
-    entryPostBytes: number;
-    chunkPreBytes: number;
-    chunkPostBytes: number;
+    entryBytes: number;
+    chunkBytes: number;
   }
   | {
     phase: "hash-function";
@@ -132,7 +113,6 @@ export type BuildProgress =
     total: number;
     name: string;
     bytes: number;
-    originalBytes: number;
   }
   | {
     phase: "hash-chunk";
@@ -140,7 +120,6 @@ export type BuildProgress =
     total: number;
     file: string;
     bytes: number;
-    originalBytes: number;
   }
   | {
     phase: "hash-shared";
@@ -148,7 +127,6 @@ export type BuildProgress =
     total: number;
     id: string;
     bytes: number;
-    originalBytes: number;
   };
 
 async function ensureDir(dir: string): Promise<void> {
@@ -204,14 +182,12 @@ async function removeDirIfExists(path: string): Promise<void> {
  * Build every function under `functionsDir` into `outDir`. Idempotent
  * w.r.t. the on-disk artifact — running twice with the same inputs
  * produces the same `manifest.json` (modulo `builtAt`) and identical
- * bundles (esbuild output is deterministic for fixed inputs).
+ * bundles (the bundler's output is deterministic for fixed inputs).
  *
- * Throws on the first bundle failure so CI fails fast with the function
- * name baked into the error. The bundler is always disposed before
- * returning, even on failure — important on Windows where esbuild's
- * worker subprocess otherwise lingers and prevents `dist/` deletion.
+ * Throws on a bundle failure so CI fails fast with the bundler's messages
+ * in the error.
  */
-async function buildOnce(opts: BuildOptions): Promise<BuildResult> {
+export async function build(opts: BuildOptions): Promise<BuildResult> {
   const startedAt = performance.now();
   const cwd = process.cwd();
   const functionsDir = isAbsolute(opts.functionsDir)
@@ -257,8 +233,6 @@ async function buildOnce(opts: BuildOptions): Promise<BuildResult> {
     profile: WORKERD_PROFILE,
     configPath: opts.configPath,
     sourcemap: opts.sourcemap ?? "linked",
-    minify: opts.minify ?? false,
-    ...(opts.esbuildTarget ? { esbuildTarget: opts.esbuildTarget } : {}),
     sharedModules,
   });
   opts.onProgress?.({
@@ -266,15 +240,12 @@ async function buildOnce(opts: BuildOptions): Promise<BuildResult> {
     functions: chunked.functions.length,
     chunks: chunked.chunks.length,
     durationMs: performance.now() - chunkStart,
-    entryPreBytes: chunked.entryMinification.preBytes,
-    entryPostBytes: chunked.entryMinification.postBytes,
-    chunkPreBytes: chunked.chunkMinification.preBytes,
-    chunkPostBytes: chunked.chunkMinification.postBytes,
+    entryBytes: chunked.functions.reduce((sum, fn) => sum + fn.byteLength, 0),
+    chunkBytes: chunked.chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0),
   });
   const bundleResults = chunked.functions;
 
   const sharedEntries: PrebuiltSharedModuleEntry[] = [];
-  const sharedMinification = { preBytes: 0, postBytes: 0 };
   for (let i = 0; i < sharedModules.length; i++) {
     const module = sharedModules[i];
     const shared = await bundleSharedModule({
@@ -282,20 +253,15 @@ async function buildOnce(opts: BuildOptions): Promise<BuildResult> {
       profile: WORKERD_PROFILE,
       outDir: sharedOutDir,
       configPath: opts.configPath,
-      minify: opts.minify ?? false,
-      ...(opts.esbuildTarget ? { esbuildTarget: opts.esbuildTarget } : {}),
     });
     const bytes = await readFile(shared.bundlePath);
     const baseName = shared.bundlePath.split(/[\\/]/).pop()!;
-    sharedMinification.preBytes += shared.originalByteLength;
-    sharedMinification.postBytes += shared.byteLength;
     opts.onProgress?.({
       phase: "hash-shared",
       current: i + 1,
       total: sharedModules.length,
       id: shared.id,
       bytes: shared.byteLength,
-      originalBytes: shared.originalByteLength,
     });
     sharedEntries.push({
       id: shared.id,
@@ -315,7 +281,6 @@ async function buildOnce(opts: BuildOptions): Promise<BuildResult> {
         total: chunked.chunks.length,
         file: chunk.file,
         bytes: chunk.byteLength,
-        originalBytes: chunk.originalByteLength,
       });
       return {
         file: chunk.file,
@@ -327,7 +292,7 @@ async function buildOnce(opts: BuildOptions): Promise<BuildResult> {
 
   // Hash each bundle. We do this on raw bytes (not the path) so the
   // resulting hash is stable across machines and can be verified at
-  // serve time without needing esbuild present.
+  // serve time without bundling anything.
   const entries: PrebuiltFunctionEntry[] = await Promise.all(
     bundleResults.map(async (r, idx) => {
       const bytes = await readFile(r.bundlePath);
@@ -344,7 +309,6 @@ async function buildOnce(opts: BuildOptions): Promise<BuildResult> {
         total: bundleResults.length,
         name: r.name,
         bytes: r.byteLength,
-        originalBytes: r.originalByteLength,
       });
       // `bundleFile` is the manifest-relative path. Always uses
       // forward slashes so the same manifest validates on both
@@ -417,18 +381,7 @@ Schema: ${PREBUILT_SCHEMA}.  Built by: ${manifest.builtBy} at ${manifest.builtAt
     manifest,
     outDir,
     durationMs: performance.now() - startedAt,
-    entryMinification: chunked.entryMinification,
-    chunkMinification: chunked.chunkMinification,
-    sharedMinification,
   };
-}
-
-export async function build(opts: BuildOptions): Promise<BuildResult> {
-  try {
-    return await buildOnce(opts);
-  } finally {
-    await disposeBundlerResources().catch(() => {});
-  }
 }
 
 /**
@@ -442,7 +395,6 @@ export async function build(opts: BuildOptions): Promise<BuildResult> {
  *   --out <path>           where to write the artifact (default ./dist)
  *   --only A,B,C           build a subset of functions
  *   --sourcemap none|linked|inline   (default: linked)
- *   --minify               also minify during the initial esbuild pass
  *   --concurrency N        bundler concurrency (default: 4)
  *   --compat-date YYYY-MM-DD
  *   --compat-flag FLAG     repeatable; bakes a compat flag into manifest
@@ -483,8 +435,6 @@ export async function runBuild(args: string[]): Promise<number> {
   let outDir = "./dist";
   let only: string[] | undefined;
   let sourcemap: boolean | "linked" | "inline" = "linked";
-  let minify = false;
-  let esbuildTarget: string | undefined;
   let concurrency = 4;
   let compatDate: string | undefined;
   const compatFlags: string[] = [];
@@ -515,12 +465,9 @@ export async function runBuild(args: string[]): Promise<number> {
         console.error(`[1tube build] unknown --sourcemap value: ${v}`);
         return 2;
       }
-    } else if (a === "--minify") {
-      minify = true;
-    } else if (a === "--ecma-target" && args[i + 1]) {
-      esbuildTarget = args[++i];
-    } else if (a.startsWith("--ecma-target=")) {
-      esbuildTarget = a.slice("--ecma-target=".length);
+    } else if (removedBuildFlag(a)) {
+      console.error(`[1tube build] ${removedBuildFlag(a)}`);
+      return 2;
     } else if (a === "--concurrency" && args[i + 1]) {
       const n = parseInt(args[++i], 10);
       if (!Number.isFinite(n) || n < 1) {
@@ -596,8 +543,6 @@ export async function runBuild(args: string[]): Promise<number> {
       ...(configPath ? { configPath } : {}),
       ...(only ? { only } : {}),
       sourcemap,
-      minify,
-      ...(esbuildTarget ? { esbuildTarget } : {}),
       concurrency,
       ...(sharedModules.length > 0 ? { sharedModules } : {}),
       ...(compatDate ? { compatibilityDate: compatDate } : {}),
@@ -609,34 +554,22 @@ export async function runBuild(args: string[]): Promise<number> {
             `[1tube build] bundling ${event.functions} function entry module(s) with shared ESM chunks…`,
           );
         } else if (event.phase === "bundle-complete") {
-          const saved = (event.entryPreBytes + event.chunkPreBytes) -
-            (event.entryPostBytes + event.chunkPostBytes);
           console.log(
             `[1tube build] bundled and minified ${event.functions} entry module(s) and ${event.chunks} chunk(s) in ${
               event.durationMs.toFixed(0)
-            }ms (entries ${fmt(event.entryPreBytes)} → ${
-              fmt(event.entryPostBytes)
-            }, chunks ${fmt(event.chunkPreBytes)} → ${
-              fmt(event.chunkPostBytes)
-            }, saved ${fmt(Math.max(0, saved))})`,
+            }ms (entries ${fmt(event.entryBytes)}, chunks ${fmt(event.chunkBytes)})`,
           );
         } else if (event.phase === "hash-function") {
           console.log(
-            `[1tube build] entry ${event.current}/${event.total}: ${event.name} ${
-              fmt(event.originalBytes)
-            } → ${fmt(event.bytes)}`,
+            `[1tube build] entry ${event.current}/${event.total}: ${event.name} ${fmt(event.bytes)}`,
           );
         } else if (event.phase === "hash-chunk") {
           console.log(
-            `[1tube build] chunk ${event.current}/${event.total}: ${event.file} ${
-              fmt(event.originalBytes)
-            } → ${fmt(event.bytes)}`,
+            `[1tube build] chunk ${event.current}/${event.total}: ${event.file} ${fmt(event.bytes)}`,
           );
         } else if (event.phase === "hash-shared") {
           console.log(
-            `[1tube build] shared runtime ${event.current}/${event.total}: ${event.id} ${
-              fmt(event.originalBytes)
-            } → ${fmt(event.bytes)}`,
+            `[1tube build] shared runtime ${event.current}/${event.total}: ${event.id} ${fmt(event.bytes)}`,
           );
         }
       },
@@ -648,9 +581,6 @@ export async function runBuild(args: string[]): Promise<number> {
       0,
     );
     const chunkBytes = manifest.chunks.reduce((acc, c) => acc + c.bytes, 0);
-    const functionPreBytes = result.entryMinification.preBytes;
-    const chunkPreBytes = result.chunkMinification.preBytes;
-    const sharedPreBytes = result.sharedMinification.preBytes;
     const sharedBytes = manifest.sharedModules.reduce(
       (acc, m) => acc + m.bundleBytes,
       0,
@@ -661,9 +591,7 @@ export async function runBuild(args: string[]): Promise<number> {
       8,
     );
     console.log(
-      `[1tube build] ${manifest.functions.length} function entry module(s), minified ${
-        fmt(functionPreBytes)
-      } → ${fmt(functionBytes)}:`,
+      `[1tube build] ${manifest.functions.length} function entry module(s), ${fmt(functionBytes)}:`,
     );
     for (const f of manifest.functions) {
       console.log(
@@ -678,9 +606,7 @@ export async function runBuild(args: string[]): Promise<number> {
     );
     if (manifest.chunks.length > 0) {
       console.log(
-        `[1tube build] ${manifest.chunks.length} shared chunk(s), minified ${
-          fmt(chunkPreBytes)
-        } → ${fmt(chunkBytes)}:`,
+        `[1tube build] ${manifest.chunks.length} shared chunk(s), ${fmt(chunkBytes)}:`,
       );
       for (const c of manifest.chunks) {
         console.log(
@@ -698,9 +624,7 @@ export async function runBuild(args: string[]): Promise<number> {
         8,
       );
       console.log(
-        `[1tube build] ${manifest.sharedModules.length} shared runtime module(s), minified ${
-          fmt(sharedPreBytes)
-        } → ${fmt(sharedBytes)}:`,
+        `[1tube build] ${manifest.sharedModules.length} shared runtime module(s), ${fmt(sharedBytes)}:`,
       );
       for (const s of manifest.sharedModules) {
         console.log(
@@ -739,9 +663,6 @@ Options:
   -o, --out <path>           Output directory (default: ./dist)
       --only A,B,C           Build only the named subset
       --sourcemap MODE       none | linked (default) | inline
-      --minify               Also minify during the initial esbuild pass
-      --ecma-target TARGET   esbuild syntax target, e.g. es2024 | esnext
-                             (default: ${DEFAULT_ESBUILD_TARGET})
       --concurrency N        Bundler concurrency (default: 4)
       --compat-date DATE     Workerd compatibility date (YYYY-MM-DD)
       --compat-flag FLAG     Add a workerd compatibility flag (repeatable)

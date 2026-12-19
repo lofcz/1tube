@@ -34,7 +34,7 @@ import { pathToFileURL } from "node:url";
 import type { BundleInput } from "../../bundler/core.ts";
 import { createDenoNamespace, createEdgeRuntime } from "../../compat/deno-shim.ts";
 import { createCompatEnvironment } from "../../compat/environment.ts";
-import { prepareBundleDependencies } from "../../compat/esbuild-plugin.ts";
+import { prepareBundleDependencies } from "../../compat/bundler-plugin.ts";
 import { readImportMap } from "../../compat/import-map.ts";
 import { compatState, configureCompat } from "../../compat/plugin.ts";
 

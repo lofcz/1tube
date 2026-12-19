@@ -83,30 +83,33 @@ test("Vercel bundles npm subpaths under builtin names and runs them in Node", as
   }
   await write(join(dir, "node_modules", "process", "browser.js"),
     'module.exports = { marker: "npm-process-browser" };');
-  const { build } = await import("esbuild");
-  const outfile = join(dir, "bundle.mjs");
-  await build({
-    stdin: { resolveDir: dir, contents: `
-      const polyfill = require('process/');
-      const browser = require('process/browser');
-      const npmAssert = require('assert/');
-      const nativeProcess = require('process');
-      const { ReadableStream } = require('stream/web');
-      const { readFile } = require('fs/promises');
-      console.log(JSON.stringify([polyfill.marker, browser.marker, npmAssert.marker,
-        typeof nativeProcess.nextTick, typeof ReadableStream, typeof readFile]));
-    ` },
-    outfile, bundle: true, format: "esm", platform: VERCEL_PROFILE.platform,
-    conditions: [...VERCEL_PROFILE.conditions], mainFields: [...VERCEL_PROFILE.mainFields],
-    plugins: [...(VERCEL_PROFILE.resolverPlugins ?? [])],
-    banner: { js: VERCEL_PROFILE.outputPreamble! },
+  await write(join(dir, "functions", "subpaths", "requires.cjs"), `
+    const polyfill = require('process/');
+    const browser = require('process/browser');
+    const npmAssert = require('assert/');
+    const nativeProcess = require('process');
+    const { ReadableStream } = require('stream/web');
+    const { readFile } = require('fs/promises');
+    module.exports = [polyfill.marker, browser.marker, npmAssert.marker,
+      typeof nativeProcess.nextTick, typeof ReadableStream, typeof readFile];
+  `);
+  await write(join(dir, "functions", "subpaths", "index.ts"),
+    'import found from "./requires.cjs";\nconsole.log("FOUND " + JSON.stringify(found));\n');
+  const out = join(dir, "out");
+  const result = await bundleAllChunked({
+    inputs: [{ name: "subpaths", entrypoint: join(dir, "functions", "subpaths", "index.ts") }],
+    outDir: out,
+    profile: VERCEL_PROFILE,
+    sourcemap: false,
   });
-  const run = Bun.spawn(["node", outfile], { stdout: "pipe", stderr: "pipe" });
+  const run = Bun.spawn(["node", result.functions[0].bundlePath], { stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(run.stdout).text(), new Response(run.stderr).text(), run.exited,
   ]);
   assertEquals(exitCode, 0, stderr);
-  assertEquals(JSON.parse(stdout), ["npm-process", "npm-process-browser", "npm-assert", "function", "function", "function"]);
+  const line = stdout.split("\n").find((one) => one.startsWith("FOUND "));
+  assert(line !== undefined, "the function ran: " + stdout + stderr);
+  assertEquals(JSON.parse(line!.slice(6)), ["npm-process", "npm-process-browser", "npm-assert", "function", "function", "function"]);
 });
 
 test("Vercel bundles give a CommonJS package its __filename and __dirname", async () => {

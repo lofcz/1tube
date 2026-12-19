@@ -1,17 +1,15 @@
 /**
- * esbuild plugin with the same Deno-compat resolution the Bun runtime uses.
+ * Bundler plugin with the same Deno-compat resolution the Bun runtime uses.
  *
- * The workerd and Vercel bundlers previously delegated to
- * `@deno/esbuild-plugin`, which resolves through Deno's own cache and
- * lockfile. Under Bun the dependency store is `.1tube/deps` (see
- * `deps.ts`), so bundles and the local runtime must resolve identically:
+ * The dependency store is `.1tube/deps` (see `deps.ts`), and bundles and the
+ * local runtime must resolve identically:
  *
  *   npm: / jsr:      → host node_modules or the managed store
  *   https: / http:   → the remote module cache (namespace `1tube-remote`)
  *   import-map keys  → deno.json `imports` / `scopes`
  *
  * Everything else (relative paths, bare packages, `node:` builtins) is left
- * to esbuild's native resolver, which walks `node_modules` from the
+ * to the bundler's own resolver, which walks `node_modules` from the
  * resolved file — so a package's own internal imports work unchanged.
  *
  * Call {@link prepareBundleDependencies} first: it installs every
@@ -21,7 +19,6 @@
 
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type * as esbuild from "esbuild";
 import { createDepGraph } from "../backends/bun/dep-graph.ts";
 import type { DependencyManager } from "./deps.ts";
 import { type ImportMap, resolveImportMap } from "./import-map.ts";
@@ -30,7 +27,7 @@ import { isRemoteSpecifier, parsePackageSpecifier } from "./specifiers.ts";
 
 const REMOTE_NS = "1tube-remote";
 
-export interface CompatEsbuildOptions {
+export interface CompatBundlerOptions {
   deps: DependencyManager;
   remote: RemoteModuleCache;
   importMap?: ImportMap;
@@ -40,7 +37,7 @@ function isDependencyPath(p: string): boolean {
   return /[\\/]node_modules[\\/]/.test(p);
 }
 
-export function compatEsbuildPlugin(opts: CompatEsbuildOptions): esbuild.Plugin {
+export function compatBundlerPlugin(opts: CompatBundlerOptions): Bun.BunPlugin {
   return {
     name: "1tube-deno-compat",
     setup(build) {
@@ -48,14 +45,14 @@ export function compatEsbuildPlugin(opts: CompatEsbuildOptions): esbuild.Plugin 
         target: string,
         importer: string,
         resolveDir: string,
-        kind: esbuild.ImportKind,
-      ): Promise<esbuild.OnResolveResult | undefined> | esbuild.OnResolveResult | undefined => {
+        kind: Bun.ImportKind,
+      ): Promise<Bun.OnResolveResult | undefined> | Bun.OnResolveResult | undefined => {
         const pkg = parsePackageSpecifier(target);
         if (pkg) return { path: opts.deps.resolveSync(pkg, importer || undefined) };
         if (isRemoteSpecifier(target)) return { path: target, namespace: REMOTE_NS };
         if (target.startsWith("file://")) return { path: fileURLToPath(target) };
         if (target.startsWith("node:")) return undefined;
-        // Bare → bare remap: let esbuild resolve the rewritten name.
+        // Bare → bare remap: let the bundler resolve the rewritten name.
         return build.resolve(target, { kind, resolveDir, importer }).then((r) =>
           r.errors.length > 0 ? undefined : { path: r.path, external: r.external, namespace: r.namespace }
         );
@@ -97,13 +94,18 @@ export function compatEsbuildPlugin(opts: CompatEsbuildOptions): esbuild.Plugin 
   };
 }
 
-/** Install every npm:/jsr: request reachable from `entries` in one batch. */
+/**
+ * Install every npm:/jsr: request reachable from `entries` in one batch.
+ * Returns what the same walk found of each entry's workers: the modules its
+ * local files reference as worker entries (worker-reference.ts), by entry name.
+ */
 export async function prepareBundleDependencies(
   entries: ReadonlyArray<{ name: string; entrypoint: string }>,
   opts: { deps: DependencyManager; importMap?: ImportMap },
-): Promise<void> {
+): Promise<Map<string, readonly string[]>> {
   const graph = createDepGraph({ importMap: opts.importMap });
   await graph.refreshMany(entries.map((e) => ({ name: e.name, entry: e.entrypoint })));
   const reqs = entries.flatMap((e) => graph.packagesFor(e.name));
   if (reqs.length > 0) await opts.deps.ensure(reqs, entries[0].entrypoint);
+  return new Map(entries.map((e) => [e.name, graph.workersFor(e.name)]));
 }

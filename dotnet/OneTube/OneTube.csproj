@@ -46,9 +46,9 @@
     OneTubeGateway/ next to the host output, and GatewayHostService
     resolves it via AppContext.BaseDirectory.
     package.json + bun.lock travel with the sources but node_modules does
-    NOT (esbuild's binary is per-platform): on first start the host runs
+    NOT: on first start the host runs
     a frozen-lockfile, production-only `bun install` in OneTubeGateway/, so the
-    gateway's own imports (hono, drizzle-orm, esbuild, …) resolve from
+    gateway's own imports (hono, drizzle-orm, …) resolve from
     OneTubeGateway/node_modules at the exact versions the lockfile pins.
     package.json is also where the gateway reads its version from;
     tsconfig.json carries the compiler options Bun applies to src/.

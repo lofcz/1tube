@@ -677,8 +677,8 @@ serve(
 `;
       await writeFile(join(tmp, "hello", "index.ts"), newSource);
 
-      // Poll for the swap. 30s budget covers cold-disk + esbuild's
-      // first incremental run on a fresh tmpdir cache.
+      // Poll for the swap. 30s budget covers a cold disk and the first
+      // rebuild on a fresh tmpdir cache.
       const pollDeadline = performance.now() + 30_000;
       let observedAfter: { message?: string } | null = null;
       while (performance.now() < pollDeadline) {

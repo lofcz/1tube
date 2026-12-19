@@ -114,9 +114,8 @@ public class GatewayHostService : IHostedService, IGatewayHost, IDisposable
     /// Written into <c>OneTubeGateway/node_modules/</c> after a
     /// successful install. Holds a fingerprint of <c>package.json</c> +
     /// <c>bun.lock</c> + the host RID, so a redeployed gateway (new
-    /// lockfile) or a tree copied across platforms (esbuild ships a
-    /// per-platform binary) re-installs, and an unchanged one skips the
-    /// install entirely.
+    /// lockfile) or a tree copied across platforms re-installs, and an
+    /// unchanged one skips the install entirely.
     /// </summary>
     private const string GatewayInstallStampFile = ".onetube-install-stamp";
 
@@ -869,7 +868,7 @@ const config :Workerd.Config = (
         {
             FileName = _bunExe!,
             // cwd = the OneTubeGateway directory we just resolved. The
-            // gateway's own imports (hono, drizzle-orm, esbuild, …)
+            // gateway's own imports (hono, drizzle-orm, …)
             // resolve from OneTubeGateway/node_modules by walking up
             // from src/ regardless of cwd; keeping cwd here just means
             // nothing the gateway defaults relative to cwd lands in the
@@ -992,11 +991,10 @@ const config :Workerd.Config = (
 
     /// <summary>
     /// Make sure the bundled gateway can resolve its own npm
-    /// dependencies (hono, drizzle-orm, esbuild, es-module-lexer,
+    /// dependencies (hono, drizzle-orm, es-module-lexer,
     /// @zip.js/zip.js). The NuGet package ships <c>package.json</c> +
-    /// <c>bun.lock</c> next to <c>src/</c> but no <c>node_modules</c>:
-    /// esbuild's binary is per-platform, so a prebuilt tree would only
-    /// work on the platform it was packed on. Instead we run
+    /// <c>bun.lock</c> next to <c>src/</c> but no <c>node_modules</c>.
+    /// Instead we run
     /// <c>bun install --frozen-lockfile --production</c> in
     /// <c>OneTubeGateway/</c> once — the lockfile pins exact versions,
     /// so every host gets the tree CI tested — and stamp the result so

@@ -44,7 +44,7 @@ import {
 import { packageDist, readPayload, runPackage } from "../src/cli/package.ts";
 import { parsePrebuiltManifest } from "../src/backends/workerd/prebuilt.ts";
 
-// Real esbuild runs over the playground; cold dependency installs are slow.
+// Real bundles of the playground; cold dependency installs are slow.
 setDefaultTimeout(120_000);
 
 const PROJECT_ROOT = resolvePath(fileURLToPath(new URL("..", import.meta.url)));
@@ -432,6 +432,44 @@ test(
 
     assert(first.envelope.contentSha256);
     assertEquals(first.envelope.contentSha256, second.envelope.contentSha256);
+  },
+);
+
+test(
+  "package contentSha256 does not depend on where the sources were built",
+  async () => {
+    // The same functions at two places, at different depths from their output:
+    // the source maps name different paths, the programs are the same.
+    const base = await mkdtemp(join(tmpdir(), "1tube-pkg-places-"));
+    try {
+      const places = [
+        { src: join(base, "one", "functions"), dist: join(base, "one", "dist") },
+        { src: join(base, "two", "deeper", "nested", "functions"), dist: join(base, "two", "dist") },
+      ];
+      const packaged = [];
+      for (const [index, place] of places.entries()) {
+        await copyDir(join(PLAYGROUND, "hello"), join(place.src, "hello"));
+        await copyDir(join(PLAYGROUND, "_shared"), join(place.src, "_shared"));
+        await build({
+          functionsDir: place.src,
+          outDir: place.dist,
+          only: ["hello"],
+          sourcemap: "linked",
+        });
+        packaged.push(await packageDist({
+          distDir: place.dist,
+          outFile: join(base, `${index}.1tube`),
+          key: KEY,
+        }));
+      }
+      assert(packaged[0].envelope.contentSha256);
+      assertEquals(packaged[0].envelope.contentSha256, packaged[1].envelope.contentSha256);
+      // The maps do differ, so the files that name them are not byte-identical.
+      const maps = await Promise.all(places.map((place) => readFile(join(place.dist, "functions", "hello.js.map"), "utf8")));
+      assert(maps[0] !== maps[1], "the two builds have different source maps");
+    } finally {
+      await rm(base, { recursive: true, force: true }).catch(() => {});
+    }
   },
 );
 

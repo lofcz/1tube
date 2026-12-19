@@ -1,7 +1,7 @@
 /**
  * workerd bundle profile.
  *
- * Owns the workerd-specific banner/footer and esbuild resolution settings that
+ * Owns the workerd-specific banner/footer and resolution settings that
  * the target-agnostic bundler core consumes through a {@link BundleProfile}.
  *
  * The banner installs, before any user code runs:
@@ -249,14 +249,22 @@ export default {
 
 /**
  * Bundle profile for the workerd backend. Resolves the leaner `worker`/`browser`
- * package builds under a `neutral` platform (workerd provides builtins via its
- * own `nodejs_compat`, reached through `node:` specifiers).
+ * package builds under the `browser` platform (workerd provides builtins via
+ * its own `nodejs_compat`, reached through `node:` specifiers).
  */
 export const WORKERD_PROFILE: BundleProfile = {
   id: "workerd",
-  platform: "neutral",
+  platform: "browser",
   conditions: ["worker", "browser", "import", "default"],
   mainFields: ["module", "main"],
+  workerThreads: false,
+  // A module in a workerd isolate has no place on a disk, so a CommonJS
+  // package finds neither name defined. The bundler would otherwise write the
+  // path each file had on the building machine into the bundle.
+  define: {
+    __filename: "undefined",
+    __dirname: "undefined",
+  },
   banner: WORKERD_BANNER,
   footer: WORKERD_FOOTER,
 };

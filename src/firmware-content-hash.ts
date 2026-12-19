@@ -3,7 +3,7 @@ import { dirname, join, normalize } from "node:path";
 import { init, parse } from "es-module-lexer";
 import { canonicalJson } from "./cli/envelope.ts";
 import type { PrebuiltManifest } from "./backends/workerd/prebuilt.ts";
-import { replaceSourceMapDirective } from "./bundler/source-map-directive.ts";
+import { withoutSourceMapReference } from "./bundler/source-map-directive.ts";
 
 async function sha256Hex(bytes: Uint8Array | string): Promise<string> {
   const data = typeof bytes === "string"
@@ -52,9 +52,9 @@ async function normalizeModule(
   knownModules: ReadonlySet<string>,
 ): Promise<{ source: string; dependencies: string[] }> {
   const dependencies: string[] = [];
-  // The directive names the map file, which is not content. Only the last
-  // line is one (bundler/source-map-directive.ts).
-  const withoutSourceMap = replaceSourceMapDirective(source, "\n");
+  // What ties a module to its map is not content, and is found only at the
+  // module's end (bundler/source-map-directive.ts).
+  const withoutSourceMap = withoutSourceMapReference(source);
   await init;
   const [imports] = parse(withoutSourceMap);
   const patches: Array<{ start: number; end: number; value: string }> = [];

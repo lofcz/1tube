@@ -3,7 +3,7 @@
  * the workerd backend (reader at serve time).
  *
  * Lives in its own module — instead of inside the build CLI — so the
- * backend can import the schema without dragging in esbuild and the
+ * backend can import the schema without dragging in the bundler and the
  * compat dependency-store machinery at serve time. A `--prebuilt`
  * deploy is supposed to need *no* bundler on the box; pulling those
  * imports through `cli/build.ts` would defeat that property at the
@@ -69,7 +69,7 @@ export interface PrebuiltManifest {
   compatibilityFlags?: string[];
   /** Env var names the build expects to be available at serve time. */
   envAllowlist: string[];
-  /** Shared dependency chunks emitted by esbuild splitting. */
+  /** Shared dependency chunks emitted by code splitting. */
   chunks: PrebuiltChunkEntry[];
   /** Gateway-owned shared module bundles used by workerd RPC stubs. */
   sharedModules: PrebuiltSharedModuleEntry[];

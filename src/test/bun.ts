@@ -7,6 +7,13 @@ import * as bun from "bun:test";
 import { fileURLToPath } from "node:url";
 import type { TestRuntime } from "./api.ts";
 import { createTestApi } from "./core.ts";
+import { installWorkerReferences } from "../compat/worker-reference.ts";
+
+// A test file that imports this module can load code that starts a worker,
+// with or without the rest of the compat layer. An import made after this
+// module has run is answered: under plain `bun test`, that is every dynamic
+// import, and a static one only below a dynamic one.
+installWorkerReferences();
 
 export * from "./assert.ts";
 export { createMock, deepEquals, expect, isMock, spyOn } from "./expect.ts";

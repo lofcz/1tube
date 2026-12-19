@@ -2,7 +2,7 @@
  * Tests for the `1tube vercel-build` CLI command and the Vercel Build Output
  * API artifacts it emits.
  *
- * Like `build-cli.test.ts`, these are real integration tests: they run esbuild
+ * Like `build-cli.test.ts`, these are real integration tests: they run the bundler
  * against the playground fixtures, write `.vercel/output` function dirs, then
  * verify the Build Output API shape (`.vc-config.json`, `package.json`, handler
  * files). One test also imports an emitted entry module under Bun (which, like
@@ -40,7 +40,7 @@ import {
   validateDeploymentId,
 } from "../src/cli/vercel-build.ts";
 
-// Real esbuild runs over the playground; cold dependency installs are slow.
+// Real bundles of the playground; cold dependency installs are slow.
 setDefaultTimeout(120_000);
 
 const PROJECT_ROOT = resolvePath(fileURLToPath(new URL("..", import.meta.url)));
@@ -832,7 +832,7 @@ test(
     // such package — not just a fixed three — and reports what it externalised.
     //
     // The fixture imports a bare specifier with no import-map entry, which
-    // esbuild rejects at RESOLVE time (offline, deterministic — exactly the
+    // the bundler rejects at RESOLVE time (offline, deterministic — exactly the
     // phase the `Could not find package …` optional-dep failure happens in).
     // A failure at LOAD time instead — e.g. an import-map alias pointing at a
     // missing file — is a real error and is intentionally NOT swallowed.
@@ -884,14 +884,13 @@ Deno.serve(() => Response.json({ ok: true, hadOptional: optional !== null }));
 test(
   "buildVercel output survives a CJS dependency that require()s at module init",
   async () => {
-    // Regression guard for the Node createRequire shim. CJS deps that
-    // `require()` during module initialisation (e.g. google-auth-library →
-    // `require("node:child_process")`) compile to esbuild's `__require` helper,
-    // which esbuild hoists into a SHARED CHUNK. esbuild's `banner` never
-    // reaches chunks, so without the profile's `outputPreamble` that chunk has
-    // no `require` in scope and throws "Dynamic require of … is not supported"
-    // at runtime. The fixture below forces exactly that code path with a local
-    // CommonJS module (offline, deterministic — `node:os` is a builtin).
+    // CJS deps that `require()` a Node builtin during module initialisation
+    // (e.g. google-auth-library → `require("node:child_process")`) need a
+    // working `require` in whichever chunk they end up in: an ES module has
+    // none of its own, and without one the chunk throws "Dynamic require of …
+    // is not supported" at runtime. The fixture below forces exactly that
+    // code path with a local CommonJS module (offline, deterministic —
+    // `node:os` is a builtin).
     const dir = await mkdtemp(join(tmpdir(), "1tube-vercel-dynreq-"));
     const out = await tmpOutDir("dynreq");
     const restoreGlobals = snapshotRuntimeGlobals();
@@ -901,8 +900,7 @@ test(
         JSON.stringify({ imports: {} }),
       );
       await mkdir(join(dir, "dynreq"), { recursive: true });
-      // CommonJS: esbuild wraps this in __commonJS and rewrites the require()
-      // call to __require(...), evaluated lazily when the module is first used.
+      // CommonJS: its require() call is evaluated when the module is first used.
       await writeFile(
         join(dir, "dynreq", "dep.cjs"),
         `const os = require("node:os");
@@ -925,8 +923,8 @@ Deno.serve(() => Response.json({ ok: true, platform: dep.platform }));
       });
       const fn = result.functions[0];
 
-      // Importing the emitted module runs the __commonJS wrapper, which invokes
-      // __require("node:os"). Before the fix this threw "Dynamic require…".
+      // Importing the emitted module runs the CommonJS module, which calls
+      // require("node:os").
       const entryAbs = join(fn.funcDir, fn.handler);
       const mod = await import(pathToFileURL(entryAbs).href);
       assertEquals(typeof mod.default, "function");

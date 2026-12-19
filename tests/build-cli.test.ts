@@ -2,10 +2,10 @@
  * Tests for the `1tube build` CLI command and the prebuilt artifact
  * loader on the workerd backend.
  *
- * These are real integration tests — they invoke esbuild against the
+ * These are real integration tests — they run the bundler against the
  * playground fixtures, write a `dist/` artifact, then verify the
  * artifact's shape, integrity verification, and (in `prebuilt mode`)
- * boot behaviour. Mocking esbuild would defeat the point: the contract
+ * boot behaviour. Mocking the bundler would defeat the point: the contract
  * is "what `1tube build` writes is what `--prebuilt` reads".
  *
  * No workerd subprocess is launched in this file — that lives in
@@ -33,7 +33,7 @@ import {
   type PrebuiltManifest,
 } from "../src/backends/workerd/prebuilt.ts";
 
-// Real esbuild runs over the playground; cold dependency installs are slow.
+// Real bundles of the playground; cold dependency installs are slow.
 setDefaultTimeout(120_000);
 
 const PROJECT_ROOT = resolvePath(fileURLToPath(new URL("..", import.meta.url)));
@@ -164,10 +164,9 @@ serve(async () => Response.json(await getCachedProfile("u1")));
       const sharedPath = join(out, m.sharedModules[0].bundleFile);
       const sharedStat = await stat(sharedPath);
       assertEquals(sharedStat.size, m.sharedModules[0].bundleBytes);
-      assert(
-        result.sharedMinification.preBytes >
-          result.sharedMinification.postBytes,
-      );
+      // Minified: the whole module is on one line.
+      const sharedCode = await readFile(sharedPath, "utf8");
+      assertEquals(sharedCode.trimEnd().split("\n").length, 1);
     } finally {
       await rm(root, { recursive: true, force: true }).catch(() => {});
       await rm(out, { recursive: true, force: true }).catch(() => {});
@@ -338,10 +337,8 @@ test(
     assertStringIncludes(output, "bundled and minified 1 entry module(s)");
     assertStringIncludes(output, "entry 1/1:");
     assertStringIncludes(output, "chunk 1/1:");
-    assertStringIncludes(output, " → ");
-    assertStringIncludes(output, "1 function entry module(s), minified");
-    assertStringIncludes(output, "1 shared chunk(s), minified");
-    assertStringIncludes(output, "minified");
+    assertStringIncludes(output, "1 function entry module(s), ");
+    assertStringIncludes(output, "1 shared chunk(s), ");
     assertStringIncludes(output, "entries +");
     assertStringIncludes(output, "chunks");
   },

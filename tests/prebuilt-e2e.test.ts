@@ -4,7 +4,7 @@
  * Runs `1tube build` against the playground, then boots the gateway with
  * `--prebuilt` pointing at the resulting artifact directory and confirms:
  *
- *   1. The gateway starts without esbuild on the critical path.
+ *   1. The gateway starts without bundling on the critical path.
  *   2. Bundled functions are reachable through the proxy.
  *   3. Editing a source file does NOT cause a reload (sealed artifact).
  *   4. A tampered bundle fails the integrity check at boot.
@@ -98,7 +98,7 @@ async function workerdAvailable(): Promise<boolean> {
 }
 
 test(
-  "prebuilt artifact serves through gateway without esbuild on the boot path",
+  "prebuilt artifact serves through gateway without bundling on the boot path",
   async () => {
     if (!(await workerdAvailable())) {
       console.log("[skipped: workerd binary not on PATH]");
@@ -391,7 +391,7 @@ test(
 
 test("prebuilt mode rejects public reload() calls", async () => {
   // Pure unit: reload() rejects from the immutable prebuilt-mode guard before
-  // reading the artifact or requiring workerd/esbuild.
+  // reading the artifact or requiring workerd or a bundler.
   const backend = createWorkerdBackend({
     functionsDir: PLAYGROUND,
     configPath: DENO_JSON,

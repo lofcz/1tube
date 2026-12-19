@@ -1,9 +1,8 @@
 /**
- * `import()` of a CommonJS package inside a code-split bundle. esbuild emits
- * such a package as a chunk with only `export default require_x()`, so
- * `const { Agent } = await import("undici")` was `undefined` in Vercel
- * bundles (minified: "m is not a constructor") while Bun and Node expose the
- * named export. The bundle must expose named exports the way Node does.
+ * `import()` of a CommonJS package inside a code-split bundle. The bundle
+ * must expose the package the way Node does: `module.exports` as `default`
+ * and its names as named exports, so `const { Agent } = await import("undici")`
+ * finds `Agent`.
  */
 
 import { afterEach, test } from "bun:test";

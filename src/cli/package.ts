@@ -64,6 +64,7 @@ import {
 } from "../backends/workerd/prebuilt.ts";
 import { computeFirmwareContentFingerprint } from "../firmware-content-hash.ts";
 import { VERSION } from "../version.ts";
+import { removedBuildFlag } from "./removed-flags.ts";
 
 /**
  * Progress event emitted at granular points during packaging.
@@ -583,7 +584,6 @@ Options:
       --version <id>         Stable version id (default: <ISO>-<8hex of manifestSha256>)
       --only A,B,C           Build only the named subset when --functions is set
       --sourcemap MODE       Build sourcemap mode: none | linked (default) | inline
-      --minify               Also minify during the initial esbuild pass
       --compat-date DATE     Workerd compatibility date for the generated manifest
       --compat-flag FLAG     Add a workerd compatibility flag (repeatable)
       --workerd-env A,B,C    Env vars baked into the manifest's allowlist
@@ -631,10 +631,11 @@ export async function runPackage(args: string[]): Promise<number> {
       buildArgs.push(a);
     } else if (a === "--config" && args[i + 1]) {
       buildArgs.push(a, args[++i]);
-    } else if (
-      a.startsWith("--config=") || a === "--no-config" || a === "--minify"
-    ) {
+    } else if (a.startsWith("--config=") || a === "--no-config") {
       buildArgs.push(a);
+    } else if (removedBuildFlag(a)) {
+      console.error(`[1tube package] ${removedBuildFlag(a)}`);
+      return 2;
     } else if ((a === "--out" || a === "-o") && args[i + 1]) {
       outFile = args[++i];
     } else if (a === "--sign-key" && args[i + 1]) signKeyArg = args[++i];

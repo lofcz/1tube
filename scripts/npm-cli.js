@@ -15,7 +15,7 @@
  * prefer to keep flags out of the command line; the Deno-era
  * `1TUBE_DENO_ARGS` is still honoured.
  *
- * The package's own dependencies (hono, esbuild, …) are installed next to it
+ * The package's own dependencies (hono, drizzle-orm, …) are installed next to it
  * by the host's package manager, so Bun resolves them from node_modules.
  */
 
