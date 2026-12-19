@@ -13,6 +13,12 @@
  * Each test file runs isolated (fresh globals and module registry), like
  * each function on the gateway: by default in parallel worker processes,
  * so `mock.module` and other module state cannot leak between files.
+ *
+ * `bun test`'s own mode flags (`--parallel`, `--isolate`, `--no-isolate`)
+ * replace that default when the caller passes one. `--no-isolate` is the
+ * opt-out: files then share one module registry and one global object
+ * (per worker with `--parallel`), so module state and globals a file
+ * leaves behind are visible to the files after it.
  */
 
 import { existsSync } from "node:fs";
@@ -107,6 +113,9 @@ Options:
   --deps-dir <path>       Managed npm:/jsr: store (default <cwd>/.1tube/deps)
   --env-file <path>       Env file loaded into the test process (repeatable)
   --no-parallel           Run files one after another in one process (still isolated)
+  --no-isolate            Share one module registry and global object between files
+                          (per worker with --parallel): faster, but a file sees the
+                          module state and globals earlier files left behind
   --                      Pass everything after it to the runner verbatim
 `);
     return 0;
@@ -145,7 +154,7 @@ Options:
     "test",
     "--preload",
     preload,
-    // Isolation unless the caller chose a mode themselves.
+    // Isolation unless the caller chose one of bun test's modes themselves.
     ...(args.forwarded.some((a) => /^--(parallel|isolate|no-isolate)(=|$)/.test(a))
       ? []
       : [args.parallel ? "--parallel" : "--isolate"]),

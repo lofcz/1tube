@@ -35,6 +35,7 @@
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { unsupportedBunMessage } from "./bun-requirement.ts";
 import { watchFs } from "./fs-watch.ts";
 import { IMPORT_MAP_FILES } from "./compat/import-map.ts";
 
@@ -42,7 +43,18 @@ import { IMPORT_MAP_FILES } from "./compat/import-map.ts";
 // Top-level dispatch
 // ---------------------------------------------------------------------------
 
+/**
+ * sysexits EX_CONFIG, the code the gateway uses for errors a restart cannot
+ * fix (`EXIT_CODES.CONFIG` in server.ts).
+ */
+const EX_CONFIG = 78;
+
 export async function run(argv: readonly string[]): Promise<void> {
+  const unsupportedBun = unsupportedBunMessage();
+  if (unsupportedBun !== null) {
+    console.error(unsupportedBun);
+    process.exit(EX_CONFIG);
+  }
   const arg0 = argv[0];
   if (arg0 === "build") {
     const { runBuild } = await import("./cli/build.ts");

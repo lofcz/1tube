@@ -45,6 +45,7 @@ import { FunctionSupervisor } from "./supervisor.ts";
 import { flushLogs } from "./log-buffer.ts";
 import { writeStderrLine } from "./stdio.ts";
 import { VERSION } from "./version.ts";
+import { unsupportedBunMessage } from "./bun-requirement.ts";
 import {
   createWorkerdBackend,
   type WorkerdBackend,
@@ -104,7 +105,8 @@ import {
 //   64  EX_USAGE        bad CLI args (e.g. unknown --backend value)
 //   78  EX_CONFIG       config error: required env vars missing,
 //                       dev secret used in prod, prebuilt manifest
-//                       mismatch, etc.
+//                       mismatch, a Bun older than package.json
+//                       `engines.bun`, etc.
 //
 // Anything in PERMANENT_EXIT_CODES is the gateway's way of telling
 // the supervisor "stop respawning me; fix the config and restart."
@@ -119,6 +121,14 @@ export const PERMANENT_EXIT_CODES: ReadonlySet<number> = new Set([
   EXIT_CODES.USAGE,
   EXIT_CODES.CONFIG,
 ]);
+
+// Hosts start this file directly (`bun src/server.ts`), without the
+// launcher, so the gateway checks its runtime itself.
+const unsupportedBun = unsupportedBunMessage();
+if (unsupportedBun !== null) {
+  console.error(unsupportedBun);
+  process.exit(EXIT_CODES.CONFIG);
+}
 
 // ---------------------------------------------------------------------------
 // CLI args & env
@@ -2500,6 +2510,13 @@ try {
     // keep Bun's own hard cap above it so that path is reachable.
     maxRequestBodySize: Math.max(opts.bodyLimitBytes * 2, 128 * 1024 * 1024),
     development: false,
+    // One gateway owns the port. With SO_REUSEPORT a second gateway would
+    // bind too and the kernel would split connections between the two, so
+    // a stale process left behind by a restart would keep answering part
+    // of the traffic with old code. Hosts rely on the bind failing instead:
+    // the launcher waits for the old gateway to exit before it starts the
+    // next one, and the .NET host frees the port first.
+    reusePort: false,
     fetch: app.fetch,
     error: serverErrorResponse,
   });

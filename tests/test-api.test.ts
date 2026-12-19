@@ -390,31 +390,46 @@ describe("node portable", () => {
   expect(run.status).toBe(0);
 });
 
-test("1tube test isolates files by default: mock.module cannot leak", async () => {
+test("1tube test isolates files by default: mocks, module state and globals cannot leak", async () => {
   const BUN_BINDING = join(ROOT, "src", "test", "bun.ts");
   const dir = await project({
     "functions/import_map.json": JSON.stringify({ imports: { "1tube/test": BUN_BINDING } }),
     "functions/_shared/flag.ts": `export const flag = () => "real";\n`,
+    "functions/_shared/counter.ts": `let n = 0;\nexport const bump = () => ++n;\n`,
     "functions/a/a.test.ts": `import { expect, mock, test } from "1tube/test";
+import { bump } from "../_shared/counter.ts";
 mock.module(import.meta.resolve("../_shared/flag.ts"), () => ({ flag: () => "mocked" }));
 const { flag } = await import("../_shared/flag.ts");
+(globalThis as any).leftover = "from a";
 test("a sees the mock", () => expect(flag()).toBe("mocked"));
+test("a counts from one", () => expect(bump()).toBe(1));
 `,
     "functions/b/b.test.ts": `import { expect, test } from "1tube/test";
 import { flag } from "../_shared/flag.ts";
+import { bump } from "../_shared/counter.ts";
 test("b sees the real module", () => expect(flag()).toBe("real"));
+test("b has fresh module state", () => expect(bump()).toBe(1));
+test("b has a fresh global", () => expect((globalThis as any).leftover).toBeUndefined());
 `,
   });
   const run = (...extra: string[]) =>
     spawnSync(process.execPath, [LAUNCH, "test", "-f", "functions", ...extra], { cwd: dir, encoding: "utf8" });
+  // Worker processes by default, one process with --no-parallel: either way
+  // nothing a file did reaches the next one.
   for (const mode of [[], ["--no-parallel"]]) {
     const r = run(...mode);
-    expect(r.stdout + r.stderr).toContain("2 pass");
+    expect(r.stdout + r.stderr).toContain("5 pass");
     expect(r.status).toBe(0);
   }
-  // Opting out of isolation shows what the default prevents.
-  const leaky = run("--no-isolate", "./functions/a", "./functions/b");
-  expect(leaky.stdout + leaky.stderr).toContain("1 fail");
+  // A mode flag of the caller's replaces the default. With --no-isolate the
+  // files run in one module registry and one global object, so b gets what
+  // a left behind there. (Whether a module mock outlives its file in that
+  // mode is Bun's decision and is not asserted.)
+  const shared = run("--no-isolate", "./functions/a", "./functions/b");
+  const out = shared.stdout + shared.stderr;
+  expect(out).toContain("(fail) b has fresh module state");
+  expect(out).toContain("(fail) b has a fresh global");
+  expect(shared.status).not.toBe(0);
 });
 
 test("hooks accept a timeout on both runners", async () => {

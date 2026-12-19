@@ -44,7 +44,7 @@ public sealed class OneTubeOptions
     // ── Binary paths ──────────────────────────────────────────────────
 
     /// <summary>
-    /// Path to the <c>bun</c> binary (Bun ≥ 1.4.3) that runs the
+    /// Path to the <c>bun</c> binary (Bun ≥ 1.5.0) that runs the
     /// gateway. Resolution rules:
     /// <list type="bullet">
     ///   <item><description>Absolute path: used verbatim.</description></item>

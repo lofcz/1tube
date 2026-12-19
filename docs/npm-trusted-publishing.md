@@ -25,4 +25,5 @@ npx 1tube package --functions supabase/functions --out fw.1tube --sign-key "$1TU
 ```
 
 The npm binary is a Node shim that invokes Bun, so downstream CI must install
-Bun (e.g. `oven-sh/setup-bun@v2`) before running `npx 1tube`.
+Bun 1.5.0 or newer (e.g. `oven-sh/setup-bun@v2`) before running `npx 1tube`.
+Older versions stop at start with a one-line message.

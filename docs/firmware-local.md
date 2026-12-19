@@ -9,10 +9,14 @@ where the curl call originates.
 
 | Tool                                                                                                                                   | Reason                                                         |
 | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| Bun ≥ 1.4.3 on PATH (or absolute path in `OneTube.BunBinary`)                                                                          | Builds the bundles + runs the gateway.                         |
+| Bun ≥ 1.5.0 on PATH (or absolute path in `OneTube.BunBinary`)                                                                          | Builds the bundles + runs the gateway.                         |
 | `workerd` binary on PATH (or absolute path in `OneTube.WorkerdBinary`)                                                                 | Runs the bundled functions when `OneTube.Backend = "Workerd"`. |
 | `priprava` configured with `OneTube.Enabled = true`, `OneTube.Firmware.Enabled = true`, and `OneTube.Firmware.SharedSecret` populated. | Hosts the firmware endpoints.                                  |
 | `sciobot-next` checked out at `C:/Users/lordo/Documents/GitHub/sciobot-next` (or wherever `OneTube.FunctionsPath` points).             | Source for the bundled functions.                              |
+
+Install a Bun release. A 1.5.0 canary build reports itself as `1.5.0` but lacks
+parts of the release, and the version check the CLI and the gateway run at start
+cannot tell the two apart.
 
 On first start the host runs `bun install --frozen-lockfile --production` in
 the bundled `OneTubeGateway/` folder to fetch the gateway's own dependencies, so
