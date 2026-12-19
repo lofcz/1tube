@@ -1191,6 +1191,68 @@ test(
   },
 );
 
+test(
+  "buildVercel places a shared file once when many functions are emitted together",
+  async () => {
+    // More functions than are emitted at a time, all carrying one shared chunk.
+    const names = Array.from({ length: 24 }, (_, i) => `fn-${String(i).padStart(2, "0")}`);
+    const dir = await mkdtemp(join(tmpdir(), "1tube-vercel-many-"));
+    const out = await tmpOutDir("many");
+    try {
+      await writeFile(join(dir, "deno.json"), JSON.stringify({ imports: {} }));
+      await mkdir(join(dir, "_shared"), { recursive: true });
+      await writeFile(join(dir, "_shared", "common.ts"), `export const tag = "shared-by-all";\n`);
+      for (const name of names) {
+        await mkdir(join(dir, name), { recursive: true });
+        await writeFile(
+          join(dir, name, "index.ts"),
+          `import { tag } from "../_shared/common.ts";\nDeno.serve(() => new Response(tag + ":${name}"));\n`,
+        );
+      }
+      const announced: string[] = [];
+      const result = await buildVercel({
+        functionsDir: dir,
+        outDir: out,
+        configPath: join(dir, "deno.json"),
+        onProgress: (event) => {
+          if (event.phase === "emit-function") announced.push(event.name);
+        },
+      });
+      // Announced in input order, whichever function finished first.
+      assertEquals(announced, names);
+      assertEquals(result.functions.map((f) => f.name), names);
+
+      const shared = result.functions[0].moduleFiles.filter((file) =>
+        result.functions.every((f) => f.moduleFiles.includes(file))
+      );
+      assert(shared.length > 0, "every function should carry the shared chunk");
+      let placed = 0;
+      for (const fn of result.functions) {
+        for (const file of fn.moduleFiles) {
+          placed++;
+          if (await exists(join(fn.funcDir, `${file}.map`))) placed++;
+        }
+      }
+      assertEquals(result.linkedFiles + result.copiedFiles, placed);
+      if (await tempDirHardLinks()) {
+        assertEquals(result.copiedFiles, 0);
+        for (const file of shared) {
+          for (const fn of result.functions) {
+            assertEquals(
+              (await stat(join(fn.funcDir, file))).nlink,
+              names.length,
+              `${file} should be one file with a name in every function`,
+            );
+          }
+        }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      await rm(out, { recursive: true, force: true }).catch(() => {});
+    }
+  },
+);
+
 test("runVercelBuild accepts --no-link-files", async () => {
   const out = await tmpOutDir("flag");
   try {

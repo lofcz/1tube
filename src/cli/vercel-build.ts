@@ -276,6 +276,37 @@ function escapeRegExp(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/**
+ * Functions emitted at a time. Emitting is link and mkdir calls: a handful
+ * in flight keeps the I/O threads busy, more only queue behind them.
+ */
+const EMIT_CONCURRENCY = 8;
+
+/**
+ * Run `fn` over `items`, at most `limit` at a time. The first failure stops
+ * further items from starting and is rethrown once those in flight settled.
+ */
+async function forEachConcurrent<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  let failure: { error: unknown } | undefined;
+  const lane = async () => {
+    while (failure === undefined && next < items.length) {
+      const index = next++;
+      try {
+        await fn(items[index], index);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  if (failure !== undefined) throw failure.error;
+}
+
 /** Minimal shape of a Build Output API route entry we read or write. */
 interface VercelRoute {
   handle?: string;
@@ -465,39 +496,61 @@ async function buildVercelOnce(
     const entries: VercelFunctionEntry[] = [];
 
     // A chunk reachable from N functions would otherwise be written N times.
-    // Link each staged file into place, and link later functions to the first
-    // placement: the staging dir can sit on another device than the output
+    // Link each staged file into place, and link later placements to the
+    // first one: the staging dir can sit on another device than the output
     // (a tmpfs `/tmp`), where only links between `.func` dirs succeed.
-    const placed = new Map<string, string>();
+    // Functions are emitted several at a time, so the first placement of a
+    // file can still be in flight when another function needs it; that one
+    // waits for it rather than placing the file a second time.
+    const firstPlacement = new Map<string, Promise<string>>();
     let linkedFiles = 0;
     let copiedFiles = 0;
-    const placeFile = async (staged: string, dest: string): Promise<void> => {
-      if (linkFiles) {
-        try {
-          await link(placed.get(staged) ?? staged, dest);
-          if (!placed.has(staged)) placed.set(staged, dest);
-          linkedFiles++;
-          return;
-        } catch (err) {
-          // A missing source is the caller's to judge (optional source maps);
-          // any other refusal (cross-device, no link support) means copy.
-          if (isNotFound(err)) throw err;
-        }
+    /** Hard-link `source` to `dest`; copy `staged` where a link is refused. */
+    const linkOrCopy = async (source: string, staged: string, dest: string): Promise<void> => {
+      try {
+        await link(source, dest);
+        linkedFiles++;
+        return;
+      } catch (err) {
+        // A missing source is the caller's to judge (optional source maps);
+        // any other refusal (cross-device, no link support) means copy.
+        if (isNotFound(err)) throw err;
       }
       await copyFile(staged, dest);
-      if (linkFiles && !placed.has(staged)) placed.set(staged, dest);
       copiedFiles++;
     };
+    const placeFile = async (staged: string, dest: string): Promise<void> => {
+      if (!linkFiles) {
+        await copyFile(staged, dest);
+        copiedFiles++;
+        return;
+      }
+      const first = firstPlacement.get(staged);
+      if (first !== undefined) {
+        await linkOrCopy(await first, staged, dest);
+        return;
+      }
+      const placing = linkOrCopy(staged, staged, dest).then(() => dest);
+      firstPlacement.set(staged, placing);
+      await placing;
+    };
 
-    for (const fn of chunked.functions) {
+    const emitFunction = async (
+      fn: ChunkedBundleAllResult["functions"][number],
+    ): Promise<VercelFunctionEntry> => {
       const funcDir = join(functionsRoot, `${fn.name}.func`);
       // Replace any stale artifact so removed chunks don't linger.
       await removeDirIfExists(funcDir);
 
+      const madeDirs = new Set<string>();
       for (const moduleFile of fn.moduleFiles) {
         const src = join(stageDir, moduleFile);
         const dest = join(funcDir, moduleFile);
-        await ensureDir(dirname(dest));
+        const dir = dirname(dest);
+        if (!madeDirs.has(dir)) {
+          madeDirs.add(dir);
+          await ensureDir(dir);
+        }
         await placeFile(src, dest);
         if (sourcemap === "linked") {
           try {
@@ -539,24 +592,33 @@ async function buildVercelOnce(
         JSON.stringify({ type: "module" }, null, 2) + "\n",
       );
 
-      const route = `${pathPrefix}/${fn.name}`;
-      entries.push({
+      return {
         name: fn.name,
-        route,
+        route: `${pathPrefix}/${fn.name}`,
         funcDir,
         handler,
         moduleFiles: [...fn.moduleFiles],
         byteLength: fn.byteLength,
         maxDuration,
-      });
-      opts.onProgress?.({
-        phase: "emit-function",
-        name: fn.name,
-        route,
-        bytes: fn.byteLength,
-        maxDuration,
-      });
-    }
+      };
+    };
+
+    // Progress is reported in input order: a function is announced once it
+    // and every function before it are in place.
+    const emitted: Array<VercelFunctionEntry | undefined> = new Array(chunked.functions.length);
+    await forEachConcurrent(chunked.functions, EMIT_CONCURRENCY, async (fn, index) => {
+      emitted[index] = await emitFunction(fn);
+      for (let entry = emitted[entries.length]; entry !== undefined; entry = emitted[entries.length]) {
+        entries.push(entry);
+        opts.onProgress?.({
+          phase: "emit-function",
+          name: entry.name,
+          route: entry.route,
+          bytes: entry.byteLength,
+          maxDuration: entry.maxDuration,
+        });
+      }
+    });
 
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
